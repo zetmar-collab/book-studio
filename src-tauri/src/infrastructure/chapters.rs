@@ -69,7 +69,7 @@ fn find_top_level(file: &mut File, kind: &[u8; 4]) -> Option<Vec<u8>> {
         } else if size == 0 {
             size = length - offset;
         }
-        if size < header_len {
+        if size < header_len || size > length - offset {
             return None;
         }
         if &header[4..8] == kind {
@@ -81,7 +81,8 @@ fn find_top_level(file: &mut File, kind: &[u8; 4]) -> Option<Vec<u8>> {
             file.read_exact(&mut data).ok()?;
             return Some(data);
         }
-        offset += size;
+        // Spreparowany rozmiar nie może przepełnić licznika ani cofnąć odczytu.
+        offset = offset.checked_add(size)?;
     }
     None
 }
@@ -148,7 +149,7 @@ fn nero_chapters(moov: &[u8]) -> Option<Vec<Chapter>> {
         let start = be_u64(chpl, at)?;
         let len = *chpl.get(at + 8)? as usize;
         let title = String::from_utf8_lossy(chpl.get(at + 9..at + 9 + len)?).trim().to_string();
-        out.push(Chapter { title, start_ms: (start / 10_000) as i64 });
+        out.push(Chapter { title, start_ms: (start / 10_000).min(i64::MAX as u64) as i64 });
         at += 9 + len;
     }
     Some(out)
@@ -193,7 +194,7 @@ fn quicktime_chapters(file: &mut File, moov: &[u8]) -> Option<Vec<Chapter>> {
                 break;
             }
             starts.push(clock);
-            clock += delta;
+            clock = clock.saturating_add(delta);
         }
     }
     // Rozmiary próbek (stsz).
@@ -221,7 +222,7 @@ fn quicktime_chapters(file: &mut File, moov: &[u8]) -> Option<Vec<Chapter>> {
                 break;
             }
             sample_offsets.push(position);
-            position += sizes[sample] as u64;
+            position = position.saturating_add(sizes[sample] as u64);
             sample += 1;
         }
     }
@@ -238,7 +239,7 @@ fn quicktime_chapters(file: &mut File, moov: &[u8]) -> Option<Vec<Chapter>> {
         let text = buffer.get(2..2 + len.min(size - 2)).unwrap_or(&[]);
         let title = String::from_utf8_lossy(text).trim().to_string();
         let start = *starts.get(index).unwrap_or(&0);
-        out.push(Chapter { title, start_ms: (start * 1000 / timescale) as i64 });
+        out.push(Chapter { title, start_ms: (start.saturating_mul(1000) / timescale).min(i64::MAX as u64) as i64 });
     }
     Some(out)
 }
@@ -272,6 +273,20 @@ mod tests {
         let chapters = read(&path);
         assert_eq!(chapters, vec![Chapter { title: "Wstęp".into(), start_ms: 0 }, Chapter { title: "Rozdział 1".into(), start_ms: 60_000 }]);
         assert!(read(&dir.join("brak.m4b")).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_box_sizes_do_not_hang_or_panic() {
+        let dir = std::env::temp_dir().join(format!("bib-chap-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("zly.m4b");
+        // Pudełko z rozmiarem 64-bitowym bliskim maksimum, potem śmieci.
+        let mut file = vec![0, 0, 0, 1, b'f', b'r', b'e', b'e'];
+        file.extend_from_slice(&u64::MAX.to_be_bytes());
+        file.extend_from_slice(&[0_u8; 64]);
+        std::fs::write(&path, &file).unwrap();
+        assert!(read(&path).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

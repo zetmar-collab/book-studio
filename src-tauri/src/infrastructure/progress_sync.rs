@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::infrastructure::annotations::{self, Annotation};
 use crate::infrastructure::archive::{metadata_backup, AudiobookRow, EbookPositionRow};
+use crate::infrastructure::audio::AudioFile;
 use crate::infrastructure::db::map_sql;
 use crate::infrastructure::files::{safe_relative, write_atomic};
 use crate::infrastructure::store::AUDIO_DIR;
@@ -40,6 +41,17 @@ fn valid_audio_dir(dir: &str) -> bool {
     })
 }
 
+/// Zakładki z innego komputera: lista, nie większa niż przy zwykłym zapisie.
+fn valid_bookmarks(json: &str) -> bool {
+    json.len() <= 500_000 && serde_json::from_str::<serde_json::Value>(json).is_ok_and(|value| value.is_array())
+}
+
+/// Lista plików audiobooka z innego komputera: każda ścieżka musi zostać w katalogu audiobooka.
+fn valid_files(json: &str) -> bool {
+    json.len() <= 5_000_000
+        && serde_json::from_str::<Vec<AudioFile>>(json).is_ok_and(|files| files.iter().all(|file| safe_relative(&file.path).is_some()))
+}
+
 /// Przyjmuje nowsze wpisy z `remote`. Zwraca liczbę zmienionych.
 pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, String> {
     let mut changed = 0;
@@ -51,6 +63,9 @@ pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, Stri
         match local {
             // Ten sam audiobook (także dodany osobno na każdym komputerze): przenosimy tylko postęp.
             Some((id, updated_at)) if row.updated_at > updated_at => {
+                if !valid_bookmarks(&row.bookmarks_json) {
+                    continue;
+                }
                 changed += conn
                     .execute(
                         "UPDATE audiobooks SET position_file=?1, position_ms=?2, speed=?3, bookmarks_json=?4, listened_ms=?5, finished_at=?6, last_played_at=?7, updated_at=?8 WHERE id=?9",
@@ -60,7 +75,14 @@ pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, Stri
             }
             Some(_) => {}
             None => {
-                if !valid_audio_dir(&row.dir_path) {
+                if !valid_audio_dir(&row.dir_path) || !valid_files(&row.files_json) || !valid_bookmarks(&row.bookmarks_json) {
+                    continue;
+                }
+                // Katalog zajęty przez audiobook innej książki — inaczej „Usuń z plikami” skasowałby cudze pliki.
+                let taken: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM audiobooks WHERE dir_path=?1 AND book_id != ?2", params![row.dir_path, row.book_id], |r| r.get(0))
+                    .map_err(map_sql)?;
+                if taken > 0 {
                     continue;
                 }
                 let book_exists: i64 = conn

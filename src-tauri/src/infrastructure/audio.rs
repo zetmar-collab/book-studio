@@ -420,7 +420,9 @@ pub fn get_for_book(conn: &Connection, paths: &StorePaths, book_id: &str) -> Res
     if let Some(base) = base_dir.as_deref() {
         let mut changed = false;
         for file in files.iter_mut().filter(|file| file.chapters.is_none()) {
-            let full = Path::new(base).join(file.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            // Ścieżka z bazy (mogła przyjść z synchronizacji) nie może wyjść poza katalog audiobooka.
+            let Some(relative) = crate::infrastructure::files::safe_relative(&file.path) else { continue };
+            let full = Path::new(base).join(relative);
             if !full.is_file() {
                 continue;
             }
