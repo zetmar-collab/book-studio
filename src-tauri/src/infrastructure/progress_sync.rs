@@ -41,6 +41,10 @@ fn normalized_audio_dir(dir: &str) -> Option<String> {
     if parts.len() < 3 || !parts[0].eq_ignore_ascii_case(AUDIO_DIR) {
         return None;
     }
+    // Zapisy, które Windows sprowadza do innej nazwy: kropka/spacja na końcu, krótkie nazwy 8.3 (`~`).
+    if parts.iter().any(|part| part.ends_with('.') || part.ends_with(' ') || part.contains('~')) {
+        return None;
+    }
     Some(parts.join("/"))
 }
 
@@ -97,7 +101,8 @@ pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, Stri
                 };
                 let taken = existing.iter().any(|(book_id, other)| {
                     book_id != &row.book_id
-                        && safe_relative(other).map(|rel| rel.to_string_lossy().replace('\\', "/")).is_some_and(|other| overlapping(&other, &dir_path))
+                        // Lokalny wpis, którego nie da się znormalizować, traktujemy jako zajęty.
+                        && safe_relative(other).map(|rel| rel.to_string_lossy().replace('\\', "/")).map_or(true, |other| overlapping(&other, &dir_path))
                 });
                 if taken {
                     continue;
@@ -211,6 +216,8 @@ mod tests {
         assert_eq!(normalized_audio_dir("Audiobooki/Lem"), None, "katalog autora jest za płytki");
         assert_eq!(normalized_audio_dir("../Audiobooki/Lem/Solaris"), None);
         assert_eq!(normalized_audio_dir("Ebooki/Lem/Solaris"), None);
+        assert_eq!(normalized_audio_dir("Audiobooki/Lem/Solaris."), None);
+        assert_eq!(normalized_audio_dir("Audiobooki/LEMSTA~1/Solaris"), None);
         assert!(overlapping("Audiobooki/Lem/Solaris", "audiobooki/lem/solaris"));
         assert!(overlapping("Audiobooki/Lem/Solaris", "Audiobooki/Lem/Solaris/CD1"));
         assert!(!overlapping("Audiobooki/Lem/Solaris", "Audiobooki/Lem/Solaris 2"));

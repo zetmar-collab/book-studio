@@ -501,6 +501,24 @@ pub fn deletable_audio_dir(library: &Path, dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Czy katalog należy (także jako nadrzędny albo podrzędny) do innego audiobooka. Porównuje ścieżki
+/// rozwiązane na dysku (`canonicalize`), więc inne zapisy tej samej ścieżki w Windows — wielkość liter,
+/// kropki i spacje na końcu, krótkie nazwy 8.3 — nie ominą sprawdzenia. Niejasny przypadek = zajęty.
+pub fn shared_with_other(conn: &Connection, paths: &StorePaths, dir: &Path, own_id: &str) -> Result<bool, String> {
+    let Ok(target) = fs::canonicalize(dir) else { return Ok(true) };
+    let mut stmt = conn.prepare("SELECT dir_path FROM audiobooks WHERE id != ?1").map_err(map_sql)?;
+    let others: Vec<String> = stmt.query_map(params![own_id], |row| row.get(0)).map_err(map_sql)?.filter_map(Result::ok).collect();
+    for stored in others {
+        let Some(path) = resolve_path(paths, &stored) else { return Ok(true) };
+        // Nieistniejący katalog nie może być innym zapisem istniejącego.
+        let Ok(other) = fs::canonicalize(&path) else { continue };
+        if crate::infrastructure::files::path_within(&target, &other) || crate::infrastructure::files::path_within(&other, &target) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Usuwa katalog po przerwanym kopiowaniu i pusty katalog autora nad nim.
 pub fn remove_copied_dir(library: &Path, dir: &Path) {
     if deletable_audio_dir(library, dir) && dir.is_dir() && fs::remove_dir_all(dir).is_ok() {
@@ -518,7 +536,7 @@ pub fn remove(conn: &Connection, paths: &StorePaths, id: &str, delete_files: boo
     touch_book(conn, &book_id)?;
     if delete_files {
         if let (Some(library), Some(dir)) = (paths.library.as_ref(), resolve_path(paths, &dir_path)) {
-            if deletable_audio_dir(library, &dir) && dir.is_dir() {
+            if deletable_audio_dir(library, &dir) && dir.is_dir() && !shared_with_other(conn, paths, &dir, id)? {
                 fs::remove_dir_all(&dir).map_err(|e| format!("Nie udało się usunąć plików: {e}"))?;
             }
         }
@@ -529,6 +547,46 @@ pub fn remove(conn: &Connection, paths: &StorePaths, id: &str, delete_files: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_with_files_spares_a_directory_another_audiobook_uses() {
+        let root = std::env::temp_dir().join(format!("bib-audio-alias-{}", Uuid::new_v4()));
+        let library = root.join("biblioteka");
+        let shared = library.join(AUDIO_DIR).join("Lem").join("Solaris");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("01.mp3"), b"x").unwrap();
+        let db = crate::infrastructure::db::Database::open(&root.join("t.sqlite")).unwrap();
+        let paths = StorePaths { library: Some(library.clone()), covers: root.join("covers") };
+        db.with(|conn| {
+            let mut ids = Vec::new();
+            for (title, dir) in [("Solaris", "Audiobooki/Lem/Solaris"), ("Inna", "audiobooki/LEM/solaris")] {
+                let draft = crate::domain::BookDraft {
+                    id: None, title: title.into(), original_title: None, subtitle: None, authors: vec!["Lem".into()],
+                    translators: vec![], publisher: None, publication_year: None, language: None, description: None,
+                    series_name: None, series_number: None, genres: vec![], tags: vec![], isbn10: None, isbn13: None,
+                    page_count: None, cover_url: None, metadata_source: Some("manual".into()), external_id: None, edition_id: None,
+                    average_rating: None, rating_source: None,
+                };
+                let book = crate::infrastructure::store::save_book(conn, draft, &paths, None)?.book_id;
+                let id = Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO audiobooks (id, book_id, dir_path, files_json, created_at, updated_at) VALUES (?1, ?2, ?3, '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![id, book, dir],
+                )
+                .map_err(map_sql)?;
+                ids.push(id);
+            }
+            // Drugi wpis wskazuje ten sam katalog innym zapisem: jego usunięcie z plikami nie kasuje katalogu.
+            remove(conn, &paths, &ids[1], true)?;
+            assert!(shared.join("01.mp3").is_file(), "katalog innego audiobooka nie może zniknąć");
+            // Właściciel, już bez współdzielenia, może skasować swój katalog.
+            remove(conn, &paths, &ids[0], true)?;
+            assert!(!shared.exists());
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn natural_order_handles_numbers_and_case() {

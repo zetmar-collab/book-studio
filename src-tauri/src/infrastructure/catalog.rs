@@ -144,7 +144,11 @@ pub fn purge_book(conn: &Connection, paths: &StorePaths, id: &str) -> Result<u32
     // Katalog audiobooka kasujemy w całości, ale tylko wewnątrz „Audiobooki” w folderze biblioteki.
     if let Some(library) = paths.library.as_ref() {
         for dir in audio_dirs {
-            if crate::infrastructure::audio::deletable_audio_dir(library, &dir) && dir.is_dir() && fs::remove_dir_all(&dir).is_ok() {
+            if crate::infrastructure::audio::deletable_audio_dir(library, &dir)
+                && dir.is_dir()
+                && !crate::infrastructure::audio::shared_with_other(conn, paths, &dir, "")?
+                && fs::remove_dir_all(&dir).is_ok()
+            {
                 removed += 1;
             }
         }
