@@ -1,6 +1,6 @@
 [package]
 name = "book-studio"
-version = "1.0.0"
+version = "1.0.1"
 description = "Biblioteka ksiazek papierowych, e-bookow i audiobookow"
 authors = ["Marek"]
 license = "MIT"

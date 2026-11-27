@@ -88,9 +88,14 @@ html[data-theme="dark"] body {
   color: var(--color-night-ink);
 }
 
-button,
-input {
-  font: inherit;
+/* W warstwie base: poza warstwą reguła nadpisywałaby klasy Tailwinda (np. text-4xl w polu tytułu). */
+@layer base {
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
 }
 
 :focus-visible {

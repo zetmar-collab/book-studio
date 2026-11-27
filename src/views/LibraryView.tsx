@@ -58,7 +58,7 @@ export function LibraryView(props: LibraryViewProps) {
   const views =
     props.kind === "paper"
       ? [["", t("filterAll")], ["loaned", t("filterLoaned")], ["overdue", t("filterOverdue")], ["finished", t("filterFinished")], ["unread", t("unread")]]
-      : [["", t("filterAll")], ["reading", t("filterReading")], ["finished", props.kind === "audio" ? t("audioFinished") : t("filterFinished")], ["unread", t("unread")]];
+      : [["", t("filterAll")], ["reading", t("filterReading")], ["finished", props.kind === "audio" ? t("filterListened") : t("filterFinished")], ["unread", props.kind === "audio" ? t("filterUnlistened") : t("unread")]];
   const tabs: [LibraryKind, string][] = [["paper", t("tabPaper")], ["ebook", t("tabEbook")], ["audio", t("tabAudio")]];
   const addLabel = props.kind === "audio" ? t("addAudio") : props.kind === "ebook" ? t("addEbook") : t("addPaper");
   const activeFilters = Object.values(props.filters).filter(Boolean).length;
@@ -200,12 +200,12 @@ export function LibraryView(props: LibraryViewProps) {
                 <span className="mt-2 block font-display text-lg leading-tight">{book.title}</span>
                 <span className="block text-sm text-muted dark:text-night-muted">{book.authors.join(", ")}</span>
               </button>
+              <QuickAction kind={props.kind} book={book} onRead={props.onRead} onListen={props.onListen} block />
               <span className="mt-1 flex items-center justify-between gap-1 text-xs text-muted">
                 <label className="flex items-center gap-1">
                   <input type="checkbox" checked={picked.includes(book.id)} onChange={() => setPicked((current) => current.includes(book.id) ? current.filter((id) => id !== book.id) : [...current, book.id])} />
                   {t("select")}
                 </label>
-                <QuickAction kind={props.kind} book={book} onRead={props.onRead} onListen={props.onListen} />
                 <button type="button" className="text-stamp" onClick={() => void removeBooks([book.id])} aria-label={`${t("remove")}: ${book.title}`}>{t("remove")}</button>
               </span>
             </li>
@@ -293,9 +293,13 @@ function Progress({ value }: { value: number }) {
   );
 }
 
-function QuickAction({ kind, book, onRead, onListen, large }: { kind: LibraryKind; book: BookCard; onRead: (id: string) => void; onListen: (id: string) => void; large?: boolean }) {
+function QuickAction({ kind, book, onRead, onListen, large, block }: { kind: LibraryKind; book: BookCard; onRead: (id: string) => void; onListen: (id: string) => void; large?: boolean; block?: boolean }) {
   const { t } = useI18n();
-  const style = large ? "shrink-0 border border-rule px-3 py-1.5 text-sm dark:border-night-rule" : "text-moss";
+  const style = large
+    ? "shrink-0 border border-rule px-3 py-1.5 text-sm dark:border-night-rule"
+    : block
+      ? "mt-2 w-full bg-binding px-2 py-1 text-sm text-sheet hover:opacity-90"
+      : "text-moss";
   if (kind === "ebook" && book.hasDigital) {
     return <button type="button" className={style} onClick={() => onRead(book.id)}>📖 {t("readAction")}</button>;
   }

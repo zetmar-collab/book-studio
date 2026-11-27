@@ -10,6 +10,12 @@ import { I18nProvider } from "./i18n";
 import { UiProvider } from "./ui";
 import { applyTheme, storedTheme } from "./theme";
 
+// Tryb demonstracyjny (zrzuty do Microsoft Store) — tylko w `npm run dev` z ?demo w adresie.
+if (import.meta.env.DEV && new URLSearchParams(location.search).has("demo")) {
+  const { installDemo } = await import("./demo");
+  installDemo();
+}
+
 applyTheme(storedTheme());
 
 createRoot(document.getElementById("root")!).render(
