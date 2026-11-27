@@ -33,12 +33,21 @@ pub fn local(conn: &Connection) -> Result<ProgressSnapshot, String> {
     Ok(ProgressSnapshot { audiobooks: backup.audiobooks, ebook_positions: backup.ebook_positions, annotations: annotations::all(conn)? })
 }
 
-/// Katalog audiobooka z innego komputera musi mieć postać `Audiobooki/Autor/Tytuł`.
-fn valid_audio_dir(dir: &str) -> bool {
-    safe_relative(dir).is_some_and(|rel| {
-        let parts: Vec<_> = rel.components().collect();
-        parts.len() >= 3 && parts[0].as_os_str() == AUDIO_DIR
-    })
+/// Katalog audiobooka z innego komputera w postaci kanonicznej `Audiobooki/Autor/Tytuł` (ukośniki `/`),
+/// albo `None`, gdy ścieżka jest niebezpieczna albo płytsza niż katalog tytułu.
+fn normalized_audio_dir(dir: &str) -> Option<String> {
+    let rel = safe_relative(dir)?;
+    let parts: Vec<String> = rel.components().map(|part| part.as_os_str().to_string_lossy().to_string()).collect();
+    if parts.len() < 3 || !parts[0].eq_ignore_ascii_case(AUDIO_DIR) {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Czy dwa katalogi to ten sam katalog albo jeden leży w drugim (bez względu na wielkość liter i ukośniki).
+fn overlapping(left: &str, right: &str) -> bool {
+    let (a, b) = (left.to_lowercase(), right.to_lowercase());
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
 /// Zakładki z innego komputera: lista, nie większa niż przy zwykłym zapisie.
@@ -75,14 +84,22 @@ pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, Stri
             }
             Some(_) => {}
             None => {
-                if !valid_audio_dir(&row.dir_path) || !valid_files(&row.files_json) || !valid_bookmarks(&row.bookmarks_json) {
+                let Some(dir_path) = normalized_audio_dir(&row.dir_path) else { continue };
+                if !valid_files(&row.files_json) || !valid_bookmarks(&row.bookmarks_json) {
                     continue;
                 }
-                // Katalog zajęty przez audiobook innej książki — inaczej „Usuń z plikami” skasowałby cudze pliki.
-                let taken: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM audiobooks WHERE dir_path=?1 AND book_id != ?2", params![row.dir_path, row.book_id], |r| r.get(0))
-                    .map_err(map_sql)?;
-                if taken > 0 {
+                // Katalog zajęty przez audiobook innej książki (ten sam, nadrzędny albo podrzędny) — inaczej
+                // „Usuń z plikami” skasowałby cudze pliki. Porównanie po normalizacji ścieżek.
+                let existing: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare("SELECT book_id, dir_path FROM audiobooks").map_err(map_sql)?;
+                    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(map_sql)?;
+                    rows.filter_map(Result::ok).collect()
+                };
+                let taken = existing.iter().any(|(book_id, other)| {
+                    book_id != &row.book_id
+                        && safe_relative(other).map(|rel| rel.to_string_lossy().replace('\\', "/")).is_some_and(|other| overlapping(&other, &dir_path))
+                });
+                if taken {
                     continue;
                 }
                 let book_exists: i64 = conn
@@ -95,7 +112,7 @@ pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, Stri
                     .execute(
                         "INSERT OR IGNORE INTO audiobooks (id, book_id, dir_path, files_json, total_ms, narrator, position_file, position_ms, speed, bookmarks_json, listened_ms, finished_at, last_played_at, created_at, updated_at)
                          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-                        params![row.id, row.book_id, row.dir_path, row.files_json, row.total_ms, row.narrator, row.position_file, row.position_ms, row.speed, row.bookmarks_json, row.listened_ms, row.finished_at, row.last_played_at, row.created_at, row.updated_at],
+                        params![row.id, row.book_id, dir_path, row.files_json, row.total_ms, row.narrator, row.position_file, row.position_ms, row.speed, row.bookmarks_json, row.listened_ms, row.finished_at, row.last_played_at, row.created_at, row.updated_at],
                     )
                     .map_err(map_sql)?;
             }
@@ -182,4 +199,20 @@ pub fn sync(conn: &Connection, folder: &Path) -> Result<usize, String> {
     let union = merged(local(conn)?, remote);
     write_atomic(&folder.join(FILE_NAME), &serde_json::to_vec_pretty(&union).map_err(|e| e.to_string())?)?;
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_dirs_are_normalized_and_overlaps_detected() {
+        assert_eq!(normalized_audio_dir("Audiobooki\\Lem\\Solaris").as_deref(), Some("Audiobooki/Lem/Solaris"));
+        assert_eq!(normalized_audio_dir("Audiobooki/Lem"), None, "katalog autora jest za płytki");
+        assert_eq!(normalized_audio_dir("../Audiobooki/Lem/Solaris"), None);
+        assert_eq!(normalized_audio_dir("Ebooki/Lem/Solaris"), None);
+        assert!(overlapping("Audiobooki/Lem/Solaris", "audiobooki/lem/solaris"));
+        assert!(overlapping("Audiobooki/Lem/Solaris", "Audiobooki/Lem/Solaris/CD1"));
+        assert!(!overlapping("Audiobooki/Lem/Solaris", "Audiobooki/Lem/Solaris 2"));
+    }
 }
