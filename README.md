@@ -2,6 +2,12 @@
 
 Biblioteka książek papierowych, e-booków i audiobooków na Windows 10/11. Baza, pliki i klucze zostają na tym komputerze.
 
+## Pobierz
+
+Windows 10 i 11: [najnowsze wydanie](https://github.com/zetmar-collab/book-studio/releases/latest) —
+instalator `Book-Studio-Setup-<wersja>.exe` albo sam program `book-studio.exe` (bez instalacji).
+Instalator nie jest podpisany, więc Windows SmartScreen może pokazać ostrzeżenie („Więcej informacji” → „Uruchom mimo to”).
+
 Program powstał z połączenia trzech wcześniejszych aplikacji: **Library Studio** (katalog, metadane, kopie),
 **Czytnik** (czytanie e-booków przez foliate-js) i **Audiobook Player** (odtwarzanie audiobooków).
 
