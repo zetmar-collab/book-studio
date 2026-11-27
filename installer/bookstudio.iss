@@ -1,5 +1,5 @@
 #define MyAppName "Book Studio"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppExeName "book-studio.exe"
 #ifndef ExePath
   #define ExePath "..\src-tauri\target\release\book-studio.exe"
@@ -26,7 +26,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=1.0.1.0
+VersionInfoVersion=1.0.2.0
 VersionInfoProductName=Book Studio
 VersionInfoDescription=Library of paper books, e-books and audiobooks
 
