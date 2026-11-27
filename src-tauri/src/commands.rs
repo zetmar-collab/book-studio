@@ -396,11 +396,13 @@ pub async fn import_from_reader(app: AppHandle, root: String, relative_paths: Ve
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        state.db.with(|conn| {
+        let report = state.db.with(|conn| {
             reader::import_books(conn, &paths, Path::new(&root), &relative_paths, &state.cancel, &mut |current, total, label| {
                 emit(app, "reader", current, total, label, current == total);
             })
-        })
+        });
+        log_transfer_notes(state, "import z czytnika", &report);
+        report
     })
     .await
 }
@@ -431,9 +433,19 @@ pub async fn import_folder(app: AppHandle, root: String, relative_paths: Vec<Str
                 emit(app, "folder", current, total, label, current == total);
             })
         });
+        log_transfer_notes(state, "dodawanie z folderu", &result);
         log_error(state, "dodawanie z folderu", result)
     })
     .await
+}
+
+/// Zapisuje w logu pliki, których nie udało się dodać — inaczej przyczyna znika razem z oknem raportu.
+fn log_transfer_notes(state: &AppState, what: &str, report: &Res<reader::TransferReport>) {
+    if let Ok(report) = report {
+        for note in report.notes.iter().filter(|note| note.code == "failed") {
+            crate::infrastructure::log::write(&state.data_dir, "error", &format!("{what}: {}: {}", note.name, note.detail));
+        }
+    }
 }
 
 // ---------- Pliki ----------

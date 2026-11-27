@@ -252,7 +252,8 @@ pub fn import_books(conn: &Connection, paths: &StorePaths, root: &Path, relative
         }
         let draft = reader_draft(&source, &device_root, &calibre);
         let title = draft.title.clone();
-        let saved = match store::save_book(conn, draft, paths, None) {
+        let cover = ebook_meta::epub_cover(&source);
+        let saved = match store::save_book(conn, draft, paths, cover) {
             Ok(saved) => saved,
             Err(error) => {
                 report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error });
@@ -264,8 +265,17 @@ pub fn import_books(conn: &Connection, paths: &StorePaths, root: &Path, relative
                 report.added += 1;
                 report.copied += 1;
             }
-            Err(error) if error.contains("już przy książce") => report.skipped += 1,
-            Err(error) => report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error }),
+            Err(error) => {
+                // Pusty wpis bez pliku nie może zostać w katalogu.
+                if saved.created {
+                    let _ = crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id);
+                }
+                if error.contains("już przy książce") {
+                    report.skipped += 1;
+                } else {
+                    report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error });
+                }
+            }
         }
     }
     progress(total, total, "");

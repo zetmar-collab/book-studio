@@ -252,6 +252,43 @@ pub fn scan(source: &Path) -> Result<AudioScan, String> {
     })
 }
 
+/// Kandydaci do dodania wielu audiobooków z jednego katalogu: każdy podkatalog z plikami audio
+/// (z podkatalogami CD1/CD2 w środku) i każdy luźny plik audio to osobny audiobook.
+pub fn batch_candidates(parent: &Path) -> Result<Vec<String>, String> {
+    if !parent.is_dir() {
+        return Err("Nie ma takiego katalogu.".into());
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(parent).map_err(|e| format!("Nie można odczytać katalogu: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let hidden = path.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(true);
+        if hidden {
+            continue;
+        }
+        if path.is_dir() {
+            let has_audio = walkdir::WalkDir::new(&path)
+                .max_depth(MAX_DEPTH)
+                .into_iter()
+                .filter_map(Result::ok)
+                .any(|e| e.file_type().is_file() && is_audio(e.path()));
+            if has_audio {
+                out.push(path);
+            }
+        } else if is_audio(&path) {
+            out.push(path);
+        }
+        if out.len() > 500 {
+            return Err("W katalogu jest ponad 500 audiobooków. Wybierz mniejszy katalog.".into());
+        }
+    }
+    if out.is_empty() {
+        return Err("W tym katalogu nie ma podkatalogów ani plików audio.".into());
+    }
+    out.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    Ok(out.into_iter().map(|p| p.display().to_string()).collect())
+}
+
 /// Bezpieczna ścieżka względna pliku w katalogu audiobooka.
 fn safe_relative_parts(relative: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -495,6 +532,20 @@ mod tests {
         let (_, files) = collect_files(&dir).unwrap();
         let names: Vec<String> = files.iter().map(|f| f.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(names, vec!["2.mp3", "10.mp3", "CD2/1.mp3"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_lists_subfolders_and_loose_files() {
+        let dir = std::env::temp_dir().join(format!("bs-batch-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("Lem - Solaris").join("CD1")).unwrap();
+        fs::create_dir_all(dir.join("Puste")).unwrap();
+        fs::write(dir.join("Lem - Solaris").join("CD1").join("01.mp3"), b"x").unwrap();
+        fs::write(dir.join("Prus - Lalka.m4b"), b"x").unwrap();
+        fs::write(dir.join("okladka.jpg"), b"x").unwrap();
+        let found: Vec<String> = batch_candidates(&dir).unwrap().iter().map(|p| Path::new(p).file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(found, vec!["Lem - Solaris", "Prus - Lalka.m4b"]);
+        assert!(batch_candidates(&dir.join("Puste")).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 

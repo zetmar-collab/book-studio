@@ -223,7 +223,7 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
         }
         let (draft, cover_file) = draft_for_file(&source, &root, &calibre);
         let title = draft.title.clone();
-        let cover = cover_file.as_deref().and_then(read_cover);
+        let cover = cover_file.as_deref().and_then(read_cover).or_else(|| ebook_meta::epub_cover(&source));
         // Gdy taka książka już jest (ten sam tytuł i autor albo ISBN), plik trafia do niej jako kolejny format.
         let saved = match store::save_book(conn, draft, paths, cover) {
             Ok(saved) => saved,
@@ -239,8 +239,17 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
                     report.added += 1;
                 }
             }
-            Err(error) if error.contains("już przy książce") => report.skipped += 1,
-            Err(error) => report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error }),
+            Err(error) => {
+                // Pusty wpis bez pliku nie może zostać w katalogu.
+                if saved.created {
+                    let _ = crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id);
+                }
+                if error.contains("już przy książce") {
+                    report.skipped += 1;
+                } else {
+                    report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error });
+                }
+            }
         }
     }
     progress(total, total, "");
@@ -284,6 +293,31 @@ mod tests {
             assert_eq!((repeat.added, repeat.skipped), (0, 2));
             let escape = import(conn, &paths, &source, &["../t.sqlite".into()], &never, &mut |_, _, _| {})?;
             assert_eq!(escape.notes.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_copy_leaves_no_empty_book_behind() {
+        let dir = std::env::temp_dir().join(format!("bib-folder-fail-{}", uuid::Uuid::new_v4()));
+        let source = dir.join("zrodlo");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("Lem, Stanisław - Solaris.epub"), b"epub-1").unwrap();
+        let library = dir.join("biblioteka");
+        fs::create_dir_all(&library).unwrap();
+        // „Ebooki” jako plik: utworzenie katalogu książki się nie uda.
+        fs::write(library.join(crate::infrastructure::store::EBOOK_DIR), b"to nie katalog").unwrap();
+        let db = Database::open(&dir.join("t.sqlite")).unwrap();
+        let paths = StorePaths { library: Some(library.clone()), covers: dir.join("covers") };
+        let never = AtomicBool::new(false);
+        db.with(|conn| {
+            let report = import(conn, &paths, &source, &["Lem, Stanisław - Solaris.epub".into()], &never, &mut |_, _, _| {})?;
+            assert_eq!(report.added, 0);
+            assert_eq!(report.notes.len(), 1, "błąd kopiowania trafia do raportu");
+            let live: i64 = conn.query_row("SELECT COUNT(*) FROM books WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(live, 0, "nie może zostać książka bez pliku");
             Ok(())
         })
         .unwrap();

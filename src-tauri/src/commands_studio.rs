@@ -27,6 +27,21 @@ pub fn pick_archive() -> Option<String> {
 }
 
 #[tauri::command]
+pub fn pick_folders() -> Vec<String> {
+    rfd::FileDialog::new()
+        .pick_folders()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+#[tauri::command]
+pub async fn audiobook_candidates(app: AppHandle, path: String) -> Res<Vec<String>> {
+    run(app, move |_, _| audio::batch_candidates(Path::new(&path))).await
+}
+
+#[tauri::command]
 pub async fn scan_audiobook(app: AppHandle, path: String) -> Res<audio::AudioScan> {
     run(app, move |_, _| audio::scan(Path::new(&path))).await
 }

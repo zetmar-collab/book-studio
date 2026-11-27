@@ -239,7 +239,7 @@ export function AddView({ kind, onSaved, onBatchSaved, onDirty, onCancel, progre
   const found = queue.filter((item) => item.status === "found").length;
 
   if (kind === "audio") {
-    return <AudioAdd onCancel={onCancel} onSaved={(id) => onSaved(id, true)} progress={progress} />;
+    return <AudioAdd onCancel={onCancel} onSaved={(id) => onSaved(id, true)} onBatchSaved={onBatchSaved} progress={progress} />;
   }
 
   return (
@@ -344,7 +344,7 @@ export function AddView({ kind, onSaved, onBatchSaved, onDirty, onCancel, progre
   );
 }
 
-function AudioAdd({ onCancel, onSaved, progress }: { onCancel: () => void; onSaved: (bookId: string) => void; progress: JobProgress | null }) {
+function AudioAdd({ onCancel, onSaved, onBatchSaved, progress }: { onCancel: () => void; onSaved: (bookId: string) => void; onBatchSaved: () => void; progress: JobProgress | null }) {
   const { t } = useI18n();
   const [path, setPath] = useState<string | null>(null);
   const [scan, setScan] = useState<AudioScan | null>(null);
@@ -412,6 +412,132 @@ function AudioAdd({ onCancel, onSaved, progress }: { onCancel: () => void; onSav
       ) : message ? (
         <p className="mt-4 text-sm" role="status">{message}</p>
       ) : null}
+      <AudioBatch busy={busy} setBusy={setBusy} onDone={onBatchSaved} progress={progress} />
     </section>
+  );
+}
+
+type BatchItem = { path: string; scan: AudioScan | null; error: string | null; picked: boolean; status: "new" | "adding" | "done" | "failed" };
+
+/** Dodawanie wielu audiobooków: lista kandydatów do zaznaczenia, kopiowanie po kolei z postępem. */
+function AudioBatch({ busy, setBusy, onDone, progress }: { busy: boolean; setBusy: (busy: boolean) => void; onDone: () => void; progress: JobProgress | null }) {
+  const { t } = useI18n();
+  const [items, setItems] = useState<BatchItem[]>([]);
+  const [message, setMessage] = useState<string | null>(null);
+  const [current, setCurrent] = useState<{ index: number; total: number } | null>(null);
+
+  async function load(paths: string[]) {
+    const fresh = paths.filter((path) => !items.some((item) => item.path === path));
+    setItems((list) => [...list, ...fresh.map((path): BatchItem => ({ path, scan: null, error: null, picked: true, status: "new" }))]);
+    setMessage(t("audioScanning"));
+    for (const path of fresh) {
+      try {
+        const scan = await api.scanAudiobook(path);
+        setItems((list) => list.map((item) => (item.path === path ? { ...item, scan } : item)));
+      } catch (cause) {
+        setItems((list) => list.map((item) => (item.path === path ? { ...item, error: errorText(cause), picked: false } : item)));
+      }
+    }
+    setMessage(null);
+  }
+
+  async function pickMany() {
+    const folders = await api.pickFolders();
+    if (folders.length) await load(folders);
+  }
+
+  async function pickParent() {
+    const parent = await api.pickFolder();
+    if (!parent) return;
+    try {
+      await load(await api.audiobookCandidates(parent));
+    } catch (cause) {
+      setMessage(errorText(cause));
+    }
+  }
+
+  async function addAll() {
+    const queue = items.filter((item) => item.picked && item.status !== "done" && item.scan);
+    if (queue.length === 0) return;
+    setBusy(true);
+    let added = 0;
+    let failed = 0;
+    for (const [index, item] of queue.entries()) {
+      setCurrent({ index: index + 1, total: queue.length });
+      setItems((list) => list.map((entry) => (entry.path === item.path ? { ...entry, status: "adding" } : entry)));
+      try {
+        await api.addAudiobook(item.path);
+        added += 1;
+        setItems((list) => list.map((entry) => (entry.path === item.path ? { ...entry, status: "done", picked: false, error: null } : entry)));
+      } catch (cause) {
+        failed += 1;
+        setItems((list) => list.map((entry) => (entry.path === item.path ? { ...entry, status: "failed", error: errorText(cause) } : entry)));
+      }
+    }
+    setCurrent(null);
+    setBusy(false);
+    setMessage(`${t("audioBatchDone")}: ${added}${failed ? ` · ${t("audioBatchFailed")}: ${failed}` : ""}`);
+    onDone();
+  }
+
+  const pickable = items.filter((item) => item.scan && item.status !== "done");
+  const picked = pickable.filter((item) => item.picked).length;
+  const mark = (item: BatchItem) =>
+    item.status === "done" ? "✓" : item.status === "adding" ? "…" : item.status === "failed" ? "✕" : !item.scan && !item.error ? "…" : "";
+  return (
+    <div className="mt-10 border-t border-rule pt-6 dark:border-night-rule">
+      <h2 className="font-display text-3xl">{t("audioBatchTitle")}</h2>
+      <p className="mt-2 max-w-[60ch] text-sm text-muted">{t("audioBatchLead")}</p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button type="button" disabled={busy} onClick={() => void pickMany()} className="border border-rule px-4 py-2 disabled:opacity-50 dark:border-night-rule">{t("audioBatchPickMany")}</button>
+        <button type="button" disabled={busy} onClick={() => void pickParent()} className="border border-rule px-4 py-2 disabled:opacity-50 dark:border-night-rule">{t("audioBatchParent")}</button>
+      </div>
+      {items.length ? (
+        <>
+          <label className="mt-4 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={pickable.length > 0 && picked === pickable.length}
+              onChange={(event) => setItems((list) => list.map((item) => (item.scan && item.status !== "done" ? { ...item, picked: event.target.checked } : item)))}
+            />
+            {t("audioBatchSelectAll")} ({picked}/{pickable.length})
+          </label>
+          <ul className="mt-2 max-h-80 overflow-auto border border-rule dark:border-night-rule">
+            {items.map((item) => (
+              <li key={item.path} className="flex items-center gap-3 border-b border-rule px-3 py-2 text-sm last:border-0 dark:border-night-rule">
+                <input
+                  type="checkbox"
+                  disabled={busy || !item.scan || item.status === "done"}
+                  checked={item.picked}
+                  onChange={(event) => setItems((list) => list.map((entry) => (entry.path === item.path ? { ...entry, picked: event.target.checked } : entry)))}
+                  aria-label={item.path}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{item.scan ? `${item.scan.title ?? "—"} — ${item.scan.author ?? "—"}` : item.path}</span>
+                  <span className="block truncate text-xs text-muted">
+                    {item.scan ? `${item.scan.files.length} · ${formatDuration(item.scan.totalMs)} · ` : ""}
+                    {item.path}
+                  </span>
+                  {item.error ? <span className="block text-xs text-stamp">{item.error}</span> : null}
+                </span>
+                <span className="shrink-0 text-xs">{mark(item)}</span>
+              </li>
+            ))}
+          </ul>
+          <button type="button" disabled={busy || picked === 0} onClick={() => void addAll()} className="mt-4 bg-stamp px-4 py-2 text-sheet disabled:opacity-50">
+            {t("audioBatchCopy")} ({picked})
+          </button>
+        </>
+      ) : null}
+      {current ? (
+        <p className="mt-3 text-sm" role="status">
+          {t("audioBatchWorking")} {current.index}/{current.total}
+          {progress && progress.job === "audio" && !progress.done ? ` · ${progress.current}/${progress.total} ${progress.label}` : ""}
+        </p>
+      ) : message ? (
+        <p className="mt-3 text-sm" role="status">{message}</p>
+      ) : null}
+    </div>
   );
 }

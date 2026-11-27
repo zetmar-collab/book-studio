@@ -146,6 +146,8 @@ pub fn run() {
             commands_studio::pick_audio,
             commands_studio::pick_archive,
             commands_studio::scan_audiobook,
+            commands_studio::pick_folders,
+            commands_studio::audiobook_candidates,
             commands_studio::add_audiobook,
             commands_studio::get_audiobook,
             commands_studio::save_audio_position,

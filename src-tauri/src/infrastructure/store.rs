@@ -185,7 +185,10 @@ pub fn list_books(conn: &Connection, query: &ListQuery, paths: &StorePaths) -> R
         args.push(like_pattern(&folded));
     }
     match query.kind.as_str() {
-        "paper" => sql.push_str(" AND EXISTS(SELECT 1 FROM book_editions e JOIN physical_copies p ON p.book_edition_id = e.id WHERE e.book_id = b.id)"),
+        // Karta „papierowe” pokazuje też wpisy bez żadnego egzemplarza, żeby żadna książka nie znikała z katalogu.
+        "paper" => sql.push_str(" AND (EXISTS(SELECT 1 FROM book_editions e JOIN physical_copies p ON p.book_edition_id = e.id WHERE e.book_id = b.id)
+            OR (NOT EXISTS(SELECT 1 FROM book_editions e JOIN digital_copies d ON d.book_edition_id = e.id WHERE e.book_id = b.id)
+                AND NOT EXISTS(SELECT 1 FROM audiobooks a WHERE a.book_id = b.id)))"),
         "ebook" => sql.push_str(" AND EXISTS(SELECT 1 FROM book_editions e JOIN digital_copies d ON d.book_edition_id = e.id WHERE e.book_id = b.id)"),
         "audio" => sql.push_str(" AND EXISTS(SELECT 1 FROM audiobooks a WHERE a.book_id = b.id)"),
         _ => {}

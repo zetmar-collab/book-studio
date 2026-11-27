@@ -89,6 +89,117 @@ pub fn from_epub(path: &Path) -> Option<ImportRow> {
     Some(row)
 }
 
+const COVER_LIMIT: u64 = 8_000_000;
+
+/// Okładka zapisana wewnątrz EPUB-a: element manifestu z `properties="cover-image"` (EPUB 3),
+/// `<meta name="cover" content="id">` (EPUB 2) albo plik obrazu z „cover” w nazwie.
+pub fn epub_cover(path: &Path) -> Option<Vec<u8>> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if !name.ends_with(".epub") {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let container = read_entry(&mut archive, "META-INF/container.xml")?;
+    let opf_path = container.split("full-path=\"").nth(1).and_then(|rest| rest.split('"').next())?.to_string();
+    let opf = read_entry(&mut archive, &opf_path)?;
+    let base = opf_path.rsplit_once('/').map(|(dir, _)| format!("{dir}/")).unwrap_or_default();
+    let items = manifest_items(&opf);
+    let cover_id = opf
+        .split("<meta")
+        .skip(1)
+        .filter_map(|chunk| chunk.split('>').next())
+        .find(|attrs| attr(attrs, "name").as_deref() == Some("cover"))
+        .and_then(|attrs| attr(attrs, "content"));
+    let href = items
+        .iter()
+        .find(|item| item.properties.split_whitespace().any(|p| p == "cover-image"))
+        .or_else(|| cover_id.as_ref().and_then(|id| items.iter().find(|item| &item.id == id)))
+        .or_else(|| items.iter().find(|item| item.media_type.starts_with("image/") && item.href.to_lowercase().contains("cover")))
+        .map(|item| item.href.clone())?;
+    let entry_name = normalize_zip_path(&format!("{base}{}", percent_decode(&href)));
+    let mut entry = archive.by_name(&entry_name).ok()?;
+    if entry.size() > COVER_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&mut entry).take(COVER_LIMIT).read_to_end(&mut bytes).ok()?;
+    crate::infrastructure::metadata::image_type(&bytes).map(|_| bytes)
+}
+
+struct ManifestItem {
+    id: String,
+    href: String,
+    media_type: String,
+    properties: String,
+}
+
+fn manifest_items(opf: &str) -> Vec<ManifestItem> {
+    opf.split("<item")
+        .skip(1)
+        .filter(|chunk| chunk.starts_with([' ', '\t', '\n', '\r']))
+        .filter_map(|chunk| chunk.split('>').next())
+        .filter_map(|attrs| {
+            Some(ManifestItem {
+                id: attr(attrs, "id").unwrap_or_default(),
+                href: attr(attrs, "href")?,
+                media_type: attr(attrs, "media-type").unwrap_or_default(),
+                properties: attr(attrs, "properties").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn attr(attrs: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        let mut rest = attrs;
+        while let Some(pos) = rest.find(&needle) {
+            // Nazwa atrybutu musi zaczynać się po spacji (np. „id”, a nie „xml:id” czy „cover-id”).
+            let before = rest[..pos].chars().last();
+            let value = &rest[pos + needle.len()..];
+            if before.is_none_or(char::is_whitespace) {
+                return value.split(quote).next().map(str::to_string);
+            }
+            rest = value;
+        }
+    }
+    None
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() && text.is_char_boundary(i + 3) {
+            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// „OEBPS/Text/../Images/cover.jpg” → „OEBPS/Images/cover.jpg”.
+fn normalize_zip_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 fn read_entry(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<String> {
     let file = archive.by_name(name).ok()?;
     if file.size() > OPF_LIMIT {
@@ -127,6 +238,27 @@ mod tests {
         assert_eq!(row.title, "AI dla Laika");
         assert_eq!(row.authors, vec!["Marek Zettel".to_string()]);
         assert_eq!(row.isbn13.as_deref(), Some("9788328396661"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_cover_embedded_in_epub() {
+        let dir = std::env::temp_dir().join(format!("bib-epubcover-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.epub");
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n0000000000000000";
+        let file = fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("META-INF/container.xml", options).unwrap();
+        zip.write_all(br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#).unwrap();
+        zip.start_file("OEBPS/content.opf", options).unwrap();
+        zip.write_all(br#"<package><metadata><dc:title>T</dc:title><meta name="cover" content="img1"/></metadata><manifest><item id="text" href="Text/a.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="Images/okladka%20duza.png" media-type="image/png"/></manifest></package>"#).unwrap();
+        zip.start_file("OEBPS/Images/okladka duza.png", options).unwrap();
+        zip.write_all(png).unwrap();
+        zip.finish().unwrap();
+        assert_eq!(epub_cover(&path).as_deref(), Some(png));
+        assert_eq!(normalize_zip_path("OEBPS/Text/../Images/c.jpg"), "OEBPS/Images/c.jpg");
         let _ = fs::remove_dir_all(dir);
     }
 

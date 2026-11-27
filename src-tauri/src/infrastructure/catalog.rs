@@ -86,6 +86,13 @@ pub fn restore_book(conn: &Connection, id: &str) -> Result<(), String> {
 
 /// Usuwa książkę z kosza na stałe: wpisy w bazie i jej pliki w katalogu biblioteki.
 /// Sam wiersz książki zostaje jako pusty nagrobek, żeby inne komputery też ją usunęły.
+/// Wycofuje książkę utworzoną przed chwilą przez import, gdy jej pliku nie udało się dodać:
+/// bez tego zostawał pusty wpis (bez pliku i okładki), niewidoczny na żadnej karcie.
+pub fn discard_new_book(conn: &Connection, paths: &StorePaths, id: &str) -> Result<(), String> {
+    crate::infrastructure::store::delete_book(conn, id)?;
+    purge_book(conn, paths, id).map(|_| ())
+}
+
 pub fn purge_book(conn: &Connection, paths: &StorePaths, id: &str) -> Result<u32, String> {
     let book = load_book(conn, id)?.ok_or_else(|| "Nie ma takiej książki.".to_string())?;
     if book.deleted_at.is_none() {
