@@ -28,6 +28,8 @@ type LibraryViewProps = {
   onAdd: () => void;
   onChanged: () => void;
   onSend: (ids: string[]) => void;
+  /** Książki, których pliku nie ma na dysku. */
+  missing: string[];
 };
 
 const field = "border border-rule bg-sheet px-2 py-1.5 dark:border-night-rule dark:bg-night";
@@ -196,6 +198,7 @@ export function LibraryView(props: LibraryViewProps) {
             <li key={book.id} className="[content-visibility:auto] [contain-intrinsic-size:auto_280px]">
               <button type="button" onClick={() => props.onOpen(book.id)} className="block w-full text-left">
                 <Cover book={book} large />
+                {props.missing.includes(book.id) ? <MissingBadge /> : null}
                 {props.kind === "audio" && book.audioProgress ? <Progress value={book.audioProgress} /> : null}
                 <span className="mt-2 block font-display text-lg leading-tight">{book.title}</span>
                 <span className="block text-sm text-muted dark:text-night-muted">{book.authors.join(", ")}</span>
@@ -232,6 +235,7 @@ export function LibraryView(props: LibraryViewProps) {
                     {book.hasDigital ? <span className="text-muted">{t("filterEbook")}</span> : null}
                     {book.hasAudio ? <span className="text-muted">{t("tabAudio")}{book.audioProgress ? ` · ${Math.round(book.audioProgress * 100)}%` : ""}</span> : null}
                     {book.finished ? <span className="text-moss">{t("filterFinished")}</span> : null}
+                    {props.missing.includes(book.id) ? <MissingBadge /> : null}
                     {book.loanedTo ? (
                       <span className={isOverdue(book.loanDue) ? "text-stamp" : "text-muted"}>
                         {t("loanedTo")}: {book.loanedTo}{book.loanDue ? `, ${t("returnBy")} ${book.loanDue}` : ""}
@@ -283,6 +287,11 @@ function Cover({ book, large }: { book: BookCard; large?: boolean }) {
       {large ? book.title : book.title.slice(0, 1)}
     </span>
   );
+}
+
+function MissingBadge() {
+  const { t } = useI18n();
+  return <span className="mt-1 inline-block border border-stamp px-1 text-xs text-stamp">⚠ {t("missingFile")}</span>;
 }
 
 function Progress({ value }: { value: number }) {

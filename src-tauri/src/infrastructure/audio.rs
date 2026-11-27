@@ -33,6 +33,9 @@ pub struct AudioFile {
     pub title: String,
     pub duration_ms: i64,
     pub size: i64,
+    /// Rozdziały wewnątrz pliku (M4B/M4A). `None` — plik jeszcze nie sprawdzony (starsze wpisy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<crate::infrastructure::chapters::Chapter>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -351,7 +354,8 @@ pub fn copy_files(
         let info = probe(&target, false);
         let size = fs::metadata(&target).map(|m| m.len() as i64).unwrap_or(0);
         let title = info.title.unwrap_or_else(|| target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
-        out.push(AudioFile { path: label.clone(), title, duration_ms: info.duration_ms, size });
+        let chapters = Some(crate::infrastructure::chapters::read(&target));
+        out.push(AudioFile { path: label.clone(), title, duration_ms: info.duration_ms, size, chapters });
         progress(index as u64 + 1, total, &label);
     }
     Ok(out)
@@ -410,8 +414,24 @@ pub fn get_for_book(conn: &Connection, paths: &StorePaths, book_id: &str) -> Res
     let Some((id, book_id, dir_path, files_json, total_ms, narrator, position_file, position_ms, speed, bookmarks_json, listened_ms, finished_at, last_played_at)) = row else {
         return Ok(None);
     };
-    let files: Vec<AudioFile> = serde_json::from_str(&files_json).unwrap_or_default();
+    let mut files: Vec<AudioFile> = serde_json::from_str(&files_json).unwrap_or_default();
     let base_dir = resolve_path(paths, &dir_path).filter(|p| p.is_dir()).map(|p| p.display().to_string());
+    // Audiobooki dodane przed obsługą rozdziałów: sprawdzamy pliki raz i zapamiętujemy wynik.
+    if let Some(base) = base_dir.as_deref() {
+        let mut changed = false;
+        for file in files.iter_mut().filter(|file| file.chapters.is_none()) {
+            let full = Path::new(base).join(file.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !full.is_file() {
+                continue;
+            }
+            file.chapters = Some(crate::infrastructure::chapters::read(&full));
+            changed = true;
+        }
+        if changed {
+            let json = serde_json::to_string(&files).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE audiobooks SET files_json=?1 WHERE id=?2", params![json, id]).map_err(map_sql)?;
+        }
+    }
     Ok(Some(AudiobookRecord {
         id,
         book_id,
@@ -450,14 +470,7 @@ pub fn save_position(conn: &Connection, position: &AudioPosition) -> Result<(), 
         )
         .map_err(map_sql)?;
     }
-    if delta > 0 {
-        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-        conn.execute(
-            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT)",
-            params![format!("listen_day:{day}"), delta.to_string()],
-        )
-        .map_err(map_sql)?;
-    }
+    crate::infrastructure::activity::add_listen(conn, delta)?;
     Ok(())
 }
 
@@ -474,6 +487,27 @@ pub fn save_bookmarks(conn: &Connection, id: &str, bookmarks: &Value) -> Result<
 }
 
 /// Usuwa audiobook z książki. Pliki kasuje tylko na życzenie i tylko w katalogu biblioteki.
+/// Czy katalog audiobooka można skasować w całości: leży w `Audiobooki` co najmniej dwa poziomy niżej
+/// (`Audiobooki/Autor/Tytuł`), więc nigdy nie jest to cały katalog autora z innymi audiobookami.
+pub fn deletable_audio_dir(library: &Path, dir: &Path) -> bool {
+    let audio_root = library.join(AUDIO_DIR);
+    if !crate::infrastructure::files::path_within(&audio_root, dir) {
+        return false;
+    }
+    crate::infrastructure::files::relative_inside(&audio_root, dir)
+        .map(|rest| rest.split('/').filter(|part| !part.is_empty()).count() >= 2)
+        .unwrap_or(false)
+}
+
+/// Usuwa katalog po przerwanym kopiowaniu i pusty katalog autora nad nim.
+pub fn remove_copied_dir(library: &Path, dir: &Path) {
+    if deletable_audio_dir(library, dir) && dir.is_dir() && fs::remove_dir_all(dir).is_ok() {
+        if let Some(parent) = dir.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
 pub fn remove(conn: &Connection, paths: &StorePaths, id: &str, delete_files: bool) -> Result<(), String> {
     let (book_id, dir_path): (String, String) = conn
         .query_row("SELECT book_id, dir_path FROM audiobooks WHERE id=?1", params![id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -482,25 +516,12 @@ pub fn remove(conn: &Connection, paths: &StorePaths, id: &str, delete_files: boo
     touch_book(conn, &book_id)?;
     if delete_files {
         if let (Some(library), Some(dir)) = (paths.library.as_ref(), resolve_path(paths, &dir_path)) {
-            let audio_root = library.join(AUDIO_DIR);
-            if crate::infrastructure::files::path_within(&audio_root, &dir) && dir != audio_root && dir.is_dir() {
+            if deletable_audio_dir(library, &dir) && dir.is_dir() {
                 fs::remove_dir_all(&dir).map_err(|e| format!("Nie udało się usunąć plików: {e}"))?;
             }
         }
     }
     Ok(())
-}
-
-/// Dzienne sumy słuchania (RRRR-MM-DD, ms) z ostatnich dni.
-pub fn listening_days(conn: &Connection) -> Result<Vec<(String, i64)>, String> {
-    let mut stmt = conn.prepare("SELECT key, value FROM app_settings WHERE key LIKE 'listen_day:%' ORDER BY key DESC LIMIT 400").map_err(map_sql)?;
-    let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-        .map_err(map_sql)?
-        .filter_map(Result::ok)
-        .map(|(key, value)| (key.trim_start_matches("listen_day:").to_string(), value.parse().unwrap_or(0)))
-        .collect();
-    Ok(rows)
 }
 
 #[cfg(test)]

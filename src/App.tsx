@@ -4,7 +4,8 @@ import { api, inDesktop } from "./api";
 import { Shell } from "./Shell";
 import { useI18n } from "./i18n";
 import { typingInField, useUi } from "./ui";
-import { errorText, type BookCard, type JobProgress, type LibraryKind, type Shelf, type ThemeId, type ViewId } from "./types";
+import { errorText, type BookCard, type ContinueItem, type JobProgress, type LibraryKind, type Shelf, type ThemeId, type ViewId } from "./types";
+import { ContinuePanel } from "./views/ContinuePanel";
 import { AudioPlayer } from "./AudioPlayer";
 import { EbookReader } from "./EbookReader";
 import { applyTheme, storedTheme, THEMES, watchSystemTheme } from "./theme";
@@ -54,6 +55,10 @@ export function App() {
   const [reading, setReading] = useState<{ digitalId: string; bookId: string; title: string } | null>(null);
   const [allBooks, setAllBooks] = useState<BookCard[]>([]);
   const settingsApplied = useRef(false);
+  const [continueItems, setContinueItems] = useState<ContinueItem[]>([]);
+  const [missing, setMissing] = useState<string[]>([]);
+  const [missingHidden, setMissingHidden] = useState(false);
+  const missingCheckedAt = useRef(0);
 
   // Wyszukiwanie odpytuje bazę dopiero po krótkiej przerwie w pisaniu.
   useEffect(() => {
@@ -102,6 +107,16 @@ export function App() {
   useEffect(() => {
     if (view === "covers" && inDesktop()) api.listBooks({ sort: "title" }).then(setAllBooks).catch(() => setAllBooks([]));
   }, [view, books]);
+
+  // „Kontynuuj” po każdej zmianie listy; brakujące pliki najwyżej co 30 s (dysk zewnętrzny bywa wolny).
+  useEffect(() => {
+    if (!inDesktop() || needsLibrary) return;
+    api.continueItems().then(setContinueItems).catch(() => setContinueItems([]));
+    if (Date.now() - missingCheckedAt.current > 30_000) {
+      missingCheckedAt.current = Date.now();
+      api.missingBooks().then(setMissing).catch(() => setMissing([]));
+    }
+  }, [books, needsLibrary]);
 
   const safeRefresh = useCallback(() => {
     refresh().catch((cause: unknown) => setError(errorText(cause)));
@@ -204,7 +219,7 @@ export function App() {
       view={view === "book" || view === "add" ? "library" : view}
       onView={(next) => void goTo(next)}
       onAdd={() => void goTo("add")}
-      footer={playing ? <AudioPlayer key={playing.bookId} bookId={playing.bookId} autoplay={playing.autoplay} onClose={() => setPlaying(null)} onChanged={safeRefresh} /> : null}
+      footer={playing ? <AudioPlayer key={playing.bookId} bookId={playing.bookId} autoplay={playing.autoplay} onClose={() => setPlaying(null)} onChanged={safeRefresh} onListenBook={startListening} onOpenBook={openBook} /> : null}
     >
       {reading ? <EbookReader digitalId={reading.digitalId} bookId={reading.bookId} title={reading.title} onClose={() => { setReading(null); safeRefresh(); }} /> : null}
       {error ? <p className="mb-6 border-l-2 border-stamp pl-4 text-stamp" role="alert">{error}</p> : null}
@@ -218,8 +233,23 @@ export function App() {
           <button type="button" className="text-muted" onClick={() => setOverdueHidden(true)}>{t("hide")}</button>
         </div>
       ) : null}
+      {missing.length > 0 && !missingHidden && view === "library" ? (
+        <div className="mb-6 flex flex-wrap items-center gap-3 border-l-2 border-stamp bg-sheet px-4 py-3 dark:bg-night-sheet" role="status">
+          <span className="flex-1">{t("missingFilesBanner").replace("{count}", String(missing.length))}</span>
+          <button type="button" className="text-muted" onClick={() => setMissingHidden(true)}>{t("hide")}</button>
+        </div>
+      ) : null}
+      {view === "library" && !query && !filter ? (
+        <ContinuePanel
+          items={continueItems}
+          onListen={startListening}
+          onRead={(digitalId, id, title) => setReading({ digitalId, bookId: id, title })}
+          onOpen={openBook}
+        />
+      ) : null}
       {view === "library" ? (
         <LibraryView
+          missing={missing}
           kind={kind}
           onKind={setKind}
           onRead={(id) => void readBook(id)}
@@ -267,6 +297,7 @@ export function App() {
           onSend={(id) => { setReaderBooks([id]); setView("reader"); }}
           onRead={(digitalId, title) => setReading({ digitalId, bookId, title })}
           onListen={startListening}
+          onOpenBook={openBook}
         />
       ) : null}
       {view === "covers" ? <CoversView books={allBooks} onChanged={safeRefresh} /> : null}

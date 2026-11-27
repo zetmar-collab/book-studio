@@ -1,10 +1,66 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { errorText, type ActivityDay, type Count, type Stats } from "../types";
+import { errorText, type ActivityDay, type Count, type Stats, type Streak } from "../types";
 
 const MONTHS_PL = ["sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru"];
 const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Seria dni z czytaniem lub słuchaniem i dzienny cel w minutach. */
+function StreakSection() {
+  const { t } = useI18n();
+  const [streak, setStreak] = useState<Streak | null>(null);
+  const [goal, setGoal] = useState("");
+  const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .activityStreak()
+      .then((next) => {
+        setStreak(next);
+        setGoal(String(next.dailyGoalMinutes));
+      })
+      .catch((cause) => setMessage(errorText(cause)));
+  }, []);
+
+  async function saveGoal() {
+    try {
+      const next = await api.setDailyGoal(Math.max(0, Math.round(Number(goal) || 0)));
+      setStreak(next);
+      setGoal(String(next.dailyGoalMinutes));
+      setMessage(t("saved"));
+    } catch (cause) {
+      setMessage(errorText(cause));
+    }
+  }
+
+  if (!streak) return message ? <p className="mt-6 text-stamp">{message}</p> : null;
+  const todayShare = streak.dailyGoalMinutes ? Math.min(100, Math.round((streak.todayMinutes / streak.dailyGoalMinutes) * 100)) : null;
+  return (
+    <section className="mt-10" aria-labelledby="streak-title">
+      <h2 id="streak-title" className="font-display text-3xl">{t("streakTitle")}</h2>
+      <dl className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3">
+        <Tile label={`${t("streakCurrent")} (${t("streakDays")})`} value={streak.current} />
+        <Tile label={`${t("streakLongest")} (${t("streakDays")})`} value={streak.longest} />
+        <Tile label={`${t("streakToday")} (${t("minutesShort")})`} value={streak.todayMinutes} />
+      </dl>
+      {todayShare !== null ? (
+        <div className="mt-3 h-2 max-w-xl bg-rule dark:bg-night-rule" role="progressbar" aria-valuemin={0} aria-valuemax={streak.dailyGoalMinutes} aria-valuenow={streak.todayMinutes}>
+          <div className="h-2 bg-moss" style={{ width: `${todayShare}%` }} />
+        </div>
+      ) : null}
+      <form className="mt-4 flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); void saveGoal(); }}>
+        <label className="text-sm">
+          {t("dailyGoal")}
+          <input type="number" min={0} max={1440} value={goal} onChange={(event) => setGoal(event.target.value)} className="mt-1 block w-28 border border-rule bg-sheet px-3 py-1.5 dark:border-night-rule dark:bg-night" />
+        </label>
+        <button type="submit" className="bg-stamp px-4 py-2 text-sheet">{t("save")}</button>
+      </form>
+      <p className="mt-2 max-w-[60ch] text-sm text-muted">{t("dailyGoalHint")}</p>
+      {message ? <p className="mt-2 text-sm" role="status">{message}</p> : null}
+    </section>
+  );
+}
 
 export function StatsView() {
   const { t, locale } = useI18n();
@@ -33,6 +89,8 @@ export function StatsView() {
       </div>
 
       <Activity />
+
+      <StreakSection />
 
       <dl className="mt-8 grid grid-cols-2 gap-4 sm:grid-cols-4">
         <Tile label={t("statsFinished")} value={stats.finished} />

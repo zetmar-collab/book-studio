@@ -316,7 +316,11 @@ pub fn restore_metadata(conn: &Connection, backup: &MetadataBackup) -> Result<St
     let report = store::import_snapshot(conn, &backup.library)?;
     let mut audio = 0;
     for row in &backup.audiobooks {
-        if safe_relative(&row.dir_path).is_none() {
+        // Katalog audiobooka musi być postaci `Audiobooki/Autor/Tytuł` — płytsza ścieżka (np. sam katalog
+        // autora) przy „Usuń z plikami” skasowałaby cudze audiobooki.
+        let Some(relative) = safe_relative(&row.dir_path) else { continue };
+        let parts: Vec<_> = relative.components().collect();
+        if parts.len() < 3 || parts[0].as_os_str() != store::AUDIO_DIR {
             continue;
         }
         let book_exists: i64 = conn
@@ -383,7 +387,7 @@ fn library_files(library: &Path) -> Vec<(PathBuf, String)> {
 /// (okładki spoza folderu biblioteki) i `book-studio.json`. Zwraca listę woluminów.
 #[allow(clippy::too_many_arguments)]
 pub fn create_archive(
-    conn: &Connection,
+    db: &crate::infrastructure::db::Database,
     library: Option<&Path>,
     covers: &Path,
     destination: &Path,
@@ -402,15 +406,23 @@ pub fn create_archive(
     let base = destination.join(format!("BookStudio-{stamp}.zip"));
     // Spójna kopia bazy przez API kopii SQLite, do pliku tymczasowego.
     let temp_db = std::env::temp_dir().join(format!("book-studio-{}.sqlite", uuid::Uuid::new_v4()));
-    {
+    // Baza jest zajęta tylko na kopię SQLite i odczyt metadanych; pakowanie plików idzie już bez blokady.
+    let metadata = db.with(|conn| {
         let mut target = Connection::open(&temp_db).map_err(|e| e.to_string())?;
         {
             let backup = rusqlite::backup::Backup::new(conn, &mut target).map_err(|e| e.to_string())?;
             backup.step(-1).map_err(|e| e.to_string())?;
         }
         target.close().map_err(|(_, e)| e.to_string())?;
-    }
-    let metadata = serde_json::to_vec_pretty(&metadata_backup(conn)?).map_err(|e| e.to_string())?;
+        metadata_backup(conn)
+    });
+    let metadata = match metadata.and_then(|m| serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_db);
+            return Err(error);
+        }
+    };
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
     if include_files {
         if let Some(lib) = library {
@@ -504,20 +516,67 @@ pub fn inspect_archive(first: &Path) -> Result<ArchiveInfo, String> {
     })
 }
 
-/// Rozpakowuje archiwum: pliki biblioteki do `library`, okładki do `covers`, bazę do pliku
-/// tymczasowego (zwracany — przywraca go wywołujący przez `backup::restore_database`).
+/// Rozpakowane archiwum czekające na zatwierdzenie. Pliki leżą w katalogach roboczych na tym samym dysku
+/// co cel, więc biblioteka zostaje nietknięta, dopóki baza nie zostanie przywrócona. Bez `commit`
+/// wszystko, co rozpakowano, znika (także po błędzie i przerwaniu).
+pub struct ExtractedArchive {
+    pub database: PathBuf,
+    staged: Vec<(PathBuf, PathBuf)>,
+    staging_dirs: Vec<PathBuf>,
+}
+
+impl ExtractedArchive {
+    /// Przenosi rozpakowane pliki na miejsce (zmiana nazwy w obrębie dysku, bez kopiowania).
+    pub fn commit(mut self, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<(), String> {
+        let staged = std::mem::take(&mut self.staged);
+        let total = staged.len() as u64;
+        for (index, (from, to)) in staged.iter().enumerate() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if fs::rename(from, to).is_err() {
+                // Inny dysk albo zablokowany plik: kopia i usunięcie.
+                crate::infrastructure::files::copy_atomic(from, to)?;
+                let _ = fs::remove_file(from);
+            }
+            progress(index as u64 + 1, total, &to.to_string_lossy());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExtractedArchive {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.database);
+        for dir in &self.staging_dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Rozpakowuje archiwum: bazę do pliku tymczasowego (sprawdzaną od razu), pliki biblioteki i okładki do
+/// katalogów roboczych. Wywołujący przywraca bazę przez `backup::restore_database`, a potem woła `commit`.
 pub fn extract_archive(
     first: &Path,
     library: Option<&Path>,
     covers: &Path,
     progress: &mut dyn FnMut(u64, u64, &str),
     cancel: &AtomicBool,
-) -> Result<PathBuf, String> {
+) -> Result<ExtractedArchive, String> {
     inspect_archive(first)?;
     let reader = SplitReader::open(first)?;
     let mut zip = zip::ZipArchive::new(reader).map_err(|_| "Archiwum jest uszkodzone albo niekompletne.".to_string())?;
     let total = zip.len() as u64;
-    let temp_db = std::env::temp_dir().join(format!("book-studio-restore-{}.sqlite", uuid::Uuid::new_v4()));
+    let token = uuid::Uuid::new_v4();
+    let mut extracted = ExtractedArchive {
+        database: std::env::temp_dir().join(format!("book-studio-restore-{token}.sqlite")),
+        staged: Vec::new(),
+        staging_dirs: Vec::new(),
+    };
+    let library_stage = library.map(|lib| lib.join(BACKUP_DIR).join(format!(".przywracanie-{token}")));
+    let covers_stage = covers.parent().unwrap_or(covers).join(format!(".przywracanie-okladek-{token}"));
+    extracted.staging_dirs.extend(library_stage.iter().cloned());
+    extracted.staging_dirs.push(covers_stage.clone());
     let mut found_db = false;
     for index in 0..zip.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -528,42 +587,39 @@ pub fn extract_archive(
             continue;
         }
         let name = entry.name().to_string();
+        // (plik roboczy, miejsce docelowe po zatwierdzeniu)
         let target = if name == "baza/biblioteka.sqlite" {
             found_db = true;
-            Some(temp_db.clone())
+            Some((extracted.database.clone(), None))
         } else if let Some(rest) = name.strip_prefix("biblioteka/") {
-            match (library, safe_relative(rest)) {
-                (Some(lib), Some(rel)) => Some(lib.join(rel)),
+            match (library, library_stage.as_ref(), safe_relative(rest)) {
+                (Some(lib), Some(stage), Some(rel)) => Some((stage.join(&rel), Some(lib.join(rel)))),
                 _ => None,
             }
         } else if let Some(rest) = name.strip_prefix("okladki/") {
-            safe_relative(rest).map(|rel| covers.join(rel))
+            safe_relative(rest).map(|rel| (covers_stage.join(&rel), Some(covers.join(rel))))
         } else {
             None
         };
-        if let Some(target) = target {
-            if let Some(parent) = target.parent() {
+        if let Some((work, destination)) = target {
+            if let Some(parent) = work.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut tmp_name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-            tmp_name.push(".part");
-            let tmp = target.with_file_name(tmp_name);
             {
-                let mut out = File::create(&tmp).map_err(|e| format!("Nie można zapisać {}: {e}", target.display()))?;
-                io::copy(&mut entry, &mut out).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("Błąd rozpakowania {name}: {e}")
-                })?;
+                let mut out = File::create(&work).map_err(|e| format!("Nie można zapisać {}: {e}", work.display()))?;
+                io::copy(&mut entry, &mut out).map_err(|e| format!("Błąd rozpakowania {name}: {e}"))?;
                 out.sync_all().map_err(|e| e.to_string())?;
             }
-            fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            if let Some(destination) = destination {
+                extracted.staged.push((work, destination));
+            }
         }
         progress(index as u64 + 1, total, &name);
     }
     if !found_db {
         return Err("W archiwum nie ma bazy biblioteki.".into());
     }
-    Ok(temp_db)
+    Ok(extracted)
 }
 
 #[cfg(test)]

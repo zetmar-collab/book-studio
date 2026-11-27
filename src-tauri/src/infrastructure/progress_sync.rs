@@ -1,0 +1,163 @@
+//! Synchronizacja postępu: miejsce i zakładki audiobooków, miejsce w e-bookach i notatki.
+//! Plik `progress.json` obok `library.json`; dla każdego wpisu wygrywa nowsza wersja (`updatedAt`).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::infrastructure::annotations::{self, Annotation};
+use crate::infrastructure::archive::{metadata_backup, AudiobookRow, EbookPositionRow};
+use crate::infrastructure::db::map_sql;
+use crate::infrastructure::files::{safe_relative, write_atomic};
+use crate::infrastructure::store::AUDIO_DIR;
+
+pub const FILE_NAME: &str = "progress.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSnapshot {
+    #[serde(default)]
+    pub audiobooks: Vec<AudiobookRow>,
+    #[serde(default)]
+    pub ebook_positions: Vec<EbookPositionRow>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
+}
+
+pub fn local(conn: &Connection) -> Result<ProgressSnapshot, String> {
+    let backup = metadata_backup(conn)?;
+    Ok(ProgressSnapshot { audiobooks: backup.audiobooks, ebook_positions: backup.ebook_positions, annotations: annotations::all(conn)? })
+}
+
+/// Katalog audiobooka z innego komputera musi mieć postać `Audiobooki/Autor/Tytuł`.
+fn valid_audio_dir(dir: &str) -> bool {
+    safe_relative(dir).is_some_and(|rel| {
+        let parts: Vec<_> = rel.components().collect();
+        parts.len() >= 3 && parts[0].as_os_str() == AUDIO_DIR
+    })
+}
+
+/// Przyjmuje nowsze wpisy z `remote`. Zwraca liczbę zmienionych.
+pub fn apply(conn: &Connection, remote: &ProgressSnapshot) -> Result<usize, String> {
+    let mut changed = 0;
+    for row in &remote.audiobooks {
+        let local: Option<(String, String)> = conn
+            .query_row("SELECT id, updated_at FROM audiobooks WHERE book_id=?1", params![row.book_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(map_sql)?;
+        match local {
+            // Ten sam audiobook (także dodany osobno na każdym komputerze): przenosimy tylko postęp.
+            Some((id, updated_at)) if row.updated_at > updated_at => {
+                changed += conn
+                    .execute(
+                        "UPDATE audiobooks SET position_file=?1, position_ms=?2, speed=?3, bookmarks_json=?4, listened_ms=?5, finished_at=?6, last_played_at=?7, updated_at=?8 WHERE id=?9",
+                        params![row.position_file, row.position_ms, row.speed, row.bookmarks_json, row.listened_ms, row.finished_at, row.last_played_at, row.updated_at, id],
+                    )
+                    .map_err(map_sql)?;
+            }
+            Some(_) => {}
+            None => {
+                if !valid_audio_dir(&row.dir_path) {
+                    continue;
+                }
+                let book_exists: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM books WHERE id=?1 AND deleted_at IS NULL", params![row.book_id], |r| r.get(0))
+                    .map_err(map_sql)?;
+                if book_exists == 0 {
+                    continue;
+                }
+                changed += conn
+                    .execute(
+                        "INSERT OR IGNORE INTO audiobooks (id, book_id, dir_path, files_json, total_ms, narrator, position_file, position_ms, speed, bookmarks_json, listened_ms, finished_at, last_played_at, created_at, updated_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                        params![row.id, row.book_id, row.dir_path, row.files_json, row.total_ms, row.narrator, row.position_file, row.position_ms, row.speed, row.bookmarks_json, row.listened_ms, row.finished_at, row.last_played_at, row.created_at, row.updated_at],
+                    )
+                    .map_err(map_sql)?;
+            }
+        }
+    }
+    for row in &remote.ebook_positions {
+        let known: i64 = conn
+            .query_row("SELECT COUNT(*) FROM digital_copies WHERE id=?1", params![row.digital_id], |r| r.get(0))
+            .map_err(map_sql)?;
+        if known == 0 {
+            continue;
+        }
+        changed += conn
+            .execute(
+                "INSERT INTO ebook_positions (digital_id, location, fraction, updated_at) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(digital_id) DO UPDATE SET location=excluded.location, fraction=excluded.fraction, updated_at=excluded.updated_at
+                 WHERE excluded.updated_at > ebook_positions.updated_at",
+                params![row.digital_id, row.location, row.fraction.map(|f| f.clamp(0.0, 1.0)), row.updated_at],
+            )
+            .map_err(map_sql)?;
+    }
+    for row in &remote.annotations {
+        if annotations::merge(conn, row)? {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Suma obu stron: dla każdego klucza nowsza wersja (wpisy, których tu nie ma, też zostają w pliku).
+pub fn merged(local: ProgressSnapshot, remote: ProgressSnapshot) -> ProgressSnapshot {
+    let mut audio: HashMap<String, AudiobookRow> = HashMap::new();
+    for row in remote.audiobooks.into_iter().chain(local.audiobooks) {
+        match audio.get(&row.book_id) {
+            Some(existing) if existing.updated_at >= row.updated_at => {}
+            _ => {
+                audio.insert(row.book_id.clone(), row);
+            }
+        }
+    }
+    let mut positions: HashMap<String, EbookPositionRow> = HashMap::new();
+    for row in remote.ebook_positions.into_iter().chain(local.ebook_positions) {
+        match positions.get(&row.digital_id) {
+            Some(existing) if existing.updated_at >= row.updated_at => {}
+            _ => {
+                positions.insert(row.digital_id.clone(), row);
+            }
+        }
+    }
+    let mut notes: HashMap<String, Annotation> = HashMap::new();
+    for row in remote.annotations.into_iter().chain(local.annotations) {
+        match notes.get(&row.id) {
+            Some(existing) if existing.updated_at >= row.updated_at => {}
+            _ => {
+                notes.insert(row.id.clone(), row);
+            }
+        }
+    }
+    let mut out = ProgressSnapshot {
+        audiobooks: audio.into_values().collect(),
+        ebook_positions: positions.into_values().collect(),
+        annotations: notes.into_values().collect(),
+    };
+    out.audiobooks.sort_by(|a, b| a.book_id.cmp(&b.book_id));
+    out.ebook_positions.sort_by(|a, b| a.digital_id.cmp(&b.digital_id));
+    out.annotations.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Brak pliku to brak postępu. Uszkodzony plik to błąd — inaczej nadpisalibyśmy cudzy postęp.
+pub fn read(folder: &Path) -> Result<ProgressSnapshot, String> {
+    let path = folder.join(FILE_NAME);
+    if !path.exists() {
+        return Ok(ProgressSnapshot::default());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("Nie można odczytać progress.json z folderu synchronizacji: {e}"))
+}
+
+/// Cały krok synchronizacji postępu z folderem. Zwraca liczbę zmian przyjętych lokalnie.
+pub fn sync(conn: &Connection, folder: &Path) -> Result<usize, String> {
+    let remote = read(folder)?;
+    let changed = apply(conn, &remote)?;
+    let union = merged(local(conn)?, remote);
+    write_atomic(&folder.join(FILE_NAME), &serde_json::to_vec_pretty(&union).map_err(|e| e.to_string())?)?;
+    Ok(changed)
+}

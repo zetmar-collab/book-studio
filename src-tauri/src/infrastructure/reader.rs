@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::infrastructure::db::Database;
 use crate::domain::{safe_component, BookDraft};
 use crate::infrastructure::ebook_meta;
 use crate::infrastructure::files::hash_file;
@@ -170,7 +171,7 @@ pub fn list_books(conn: &Connection, root: &Path) -> Result<Vec<ReaderFile>, Str
     Ok(files)
 }
 
-pub fn send_books(conn: &Connection, paths: &StorePaths, root: &Path, book_ids: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
+pub fn send_books(db: &Database, paths: &StorePaths, root: &Path, book_ids: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
     let device = device_from_path(root)?;
     let profile = profile_for(&device);
     let send = send_dir(&device, profile);
@@ -181,11 +182,11 @@ pub fn send_books(conn: &Connection, paths: &StorePaths, root: &Path, book_ids: 
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let files = store::catalog_files(conn, book_id, paths)?;
+        let files = db.with(|conn| store::catalog_files(conn, book_id, paths))?;
         let title = files.first().map(|file| file.title.clone()).unwrap_or_else(|| book_id.clone());
         progress(index as u64, total, &title);
         if files.is_empty() {
-            let missing = store::get_book(conn, book_id).map(|details| details.book.title).unwrap_or(title);
+            let missing = db.with(|conn| store::get_book(conn, book_id)).map(|details| details.book.title).unwrap_or(title);
             report.notes.push(TransferNote { code: "no-file".into(), name: missing, detail: String::new() });
             continue;
         }
@@ -211,7 +212,7 @@ pub fn send_books(conn: &Connection, paths: &StorePaths, root: &Path, book_ids: 
     Ok(report)
 }
 
-pub fn import_books(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
+pub fn import_books(db: &Database, paths: &StorePaths, root: &Path, relative_paths: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
     let device = device_from_path(root)?;
     let profile = profile_for(&device);
     let scan = scan_dir(&device, profile);
@@ -246,21 +247,21 @@ pub fn import_books(conn: &Connection, paths: &StorePaths, root: &Path, relative
                 continue;
             }
         };
-        if store::title_for_hash(conn, &hash)?.is_some() {
+        if db.with(|conn| store::title_for_hash(conn, &hash))?.is_some() {
             report.skipped += 1;
             continue;
         }
         let draft = reader_draft(&source, &device_root, &calibre);
         let title = draft.title.clone();
         let cover = ebook_meta::epub_cover(&source);
-        let saved = match store::save_book(conn, draft, paths, cover) {
+        let saved = match db.with(|conn| store::save_book(conn, draft, paths, cover)) {
             Ok(saved) => saved,
             Err(error) => {
                 report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error });
                 continue;
             }
         };
-        match store::register_digital(conn, &saved.book_id, &source, paths) {
+        match store::register_digital_db(db, &saved.book_id, &source, paths) {
             Ok(_) => {
                 report.added += 1;
                 report.copied += 1;
@@ -268,7 +269,7 @@ pub fn import_books(conn: &Connection, paths: &StorePaths, root: &Path, relative
             Err(error) => {
                 // Pusty wpis bez pliku nie może zostać w katalogu.
                 if saved.created {
-                    let _ = crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id);
+                    let _ = db.with(|conn| crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id));
                 }
                 if error.contains("już przy książce") {
                     report.skipped += 1;
@@ -776,22 +777,22 @@ mod tests {
                 theme: None, open_library: None, google_books: None, national_library: None, lubimy_czytac: None, upolujebooka: None, empik: None, apple_books: None, locale: None,
                 auto_backup: None, backup_dir: None, sync_provider: None, sync_dir: None, webdav_url: None, webdav_user: None, reading_goal: None,
             })?;
-            let paths = StorePaths { library: Some(library.clone()), covers: root.join("covers") };
-            let saved = store::save_book(conn, draft_for("Pan Tadeusz", "Mickiewicz, Adam"), &paths, None)?;
-            store::register_digital(conn, &saved.book_id, &source, &paths)?;
-            let cancel = AtomicBool::new(false);
-            let mut ticks = Vec::new();
-            let report = send_books(conn, &paths, &kindle, &[saved.book_id.clone()], &cancel, &mut |c, t, n| ticks.push((c, t, n.to_string())))?;
-            assert_eq!(report.copied, 1);
-            assert!(kindle.join("documents").join(SEND_FOLDER).join("Mickiewicz, Adam - Pan Tadeusz.epub").is_file());
-            let again = send_books(conn, &paths, &kindle, &[saved.book_id.clone()], &cancel, &mut |_, _, _| {})?;
-            assert_eq!(again.skipped, 1);
-            store::register_digital(conn, &saved.book_id, &mobi, &paths)?;
-            let refused = send_books(conn, &paths, &tolino, &[saved.book_id], &cancel, &mut |_, _, _| {})?;
-            assert!(refused.notes.iter().any(|note| note.code == "bad-format"));
-            assert!(tolino.join("Books").join(SEND_FOLDER).join("Mickiewicz, Adam - Pan Tadeusz.epub").is_file());
             Ok(())
         }).unwrap();
+        let paths = StorePaths { library: Some(library.clone()), covers: root.join("covers") };
+        let saved = db.with(|conn| store::save_book(conn, draft_for("Pan Tadeusz", "Mickiewicz, Adam"), &paths, None)).unwrap();
+        store::register_digital_db(&db, &saved.book_id, &source, &paths).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut ticks = Vec::new();
+        let report = send_books(&db, &paths, &kindle, &[saved.book_id.clone()], &cancel, &mut |c, t, n| ticks.push((c, t, n.to_string()))).unwrap();
+        assert_eq!(report.copied, 1);
+        assert!(kindle.join("documents").join(SEND_FOLDER).join("Mickiewicz, Adam - Pan Tadeusz.epub").is_file());
+        let again = send_books(&db, &paths, &kindle, &[saved.book_id.clone()], &cancel, &mut |_, _, _| {}).unwrap();
+        assert_eq!(again.skipped, 1);
+        store::register_digital_db(&db, &saved.book_id, &mobi, &paths).unwrap();
+        let refused = send_books(&db, &paths, &tolino, &[saved.book_id], &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(refused.notes.iter().any(|note| note.code == "bad-format"));
+        assert!(tolino.join("Books").join(SEND_FOLDER).join("Mickiewicz, Adam - Pan Tadeusz.epub").is_file());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -812,16 +813,16 @@ mod tests {
                 theme: None, open_library: None, google_books: None, national_library: None, lubimy_czytac: None, upolujebooka: None, empik: None, apple_books: None, locale: None,
                 auto_backup: None, backup_dir: None, sync_provider: None, sync_dir: None, webdav_url: None, webdav_user: None, reading_goal: None,
             })?;
-            let paths = StorePaths { library: Some(library), covers: root.join("covers") };
-            let cancel = AtomicBool::new(false);
-            let report = import_books(conn, &paths, &kindle, &["Lem, Stanisław - Solaris.epub".into()], &cancel, &mut |_, _, _| {})?;
-            assert_eq!(report.added, 1);
-            let listed = list_books(conn, &kindle)?;
-            assert!(listed.iter().any(|file| file.already_in_catalog && file.file_name.contains("Solaris")));
-            let again = import_books(conn, &paths, &kindle, &["../system/version.txt".into()], &cancel, &mut |_, _, _| {})?;
-            assert!(again.notes.iter().any(|note| note.code == "failed"));
             Ok(())
         }).unwrap();
+        let paths = StorePaths { library: Some(library), covers: root.join("covers") };
+        let cancel = AtomicBool::new(false);
+        let report = import_books(&db, &paths, &kindle, &["Lem, Stanisław - Solaris.epub".into()], &cancel, &mut |_, _, _| {}).unwrap();
+        assert_eq!(report.added, 1);
+        let listed = db.with(|conn| list_books(conn, &kindle)).unwrap();
+        assert!(listed.iter().any(|file| file.already_in_catalog && file.file_name.contains("Solaris")));
+        let again = import_books(&db, &paths, &kindle, &["../system/version.txt".into()], &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(again.notes.iter().any(|note| note.code == "failed"));
         let _ = fs::remove_dir_all(root);
     }
 }

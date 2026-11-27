@@ -134,8 +134,13 @@ function respond(cmd: string, args: Record<string, unknown>, lang: string): unkn
       return activity();
     case "reading_stats":
       return { year: 2026, goal: 24, finished: 17, pages: 5480, byMonth: [1, 2, 1, 3, 1, 2, 2, 1, 1, 2, 1, 0], totalBooks: 12, paper: 10, ebooks: 9, loaned: 1, overdue: 0, unread: 6, topGenres: [{ name: "powieść", count: 5 }, { name: "science fiction", count: 3 }, { name: "powieść historyczna", count: 3 }], topAuthors: [{ name: "Stanisław Lem", count: 3 }, { name: "Bolesław Prus", count: 2 }, { name: "Henryk Sienkiewicz", count: 2 }], byYear: [] };
+    case "activity_streak":
+      return { dailyGoalMinutes: 30, current: 12, longest: 21, todayMinutes: 34 };
     case "list_backups":
     case "list_conflicts":
+    case "continue_items":
+    case "missing_books":
+    case "list_annotations":
       return [];
     case "plugin:event|listen":
       return 1;

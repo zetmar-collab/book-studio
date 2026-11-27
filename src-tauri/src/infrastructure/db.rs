@@ -10,9 +10,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../../migrations/002_evolve.sql")),
     (3, include_str!("../../migrations/003_trash_search.sql")),
     (4, include_str!("../../migrations/004_audiobooks.sql")),
+    (5, include_str!("../../migrations/005_activity_annotations.sql")),
 ];
 
-pub const LATEST_SCHEMA: i64 = 4;
+pub const LATEST_SCHEMA: i64 = 5;
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -25,6 +26,7 @@ impl Database {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(path).map_err(map_sql)?;
+        ensure_supported(&conn)?;
         safety_copy_before_migration(&conn, path)?;
         prepare(&conn)?;
         let db = Self {
@@ -62,6 +64,17 @@ impl Database {
             }
         }
     }
+}
+
+pub const NEWER_SCHEMA: &str = "Ta baza pochodzi z nowszej wersji Book Studio. Zaktualizuj program.";
+
+/// Baza z nowszej wersji programu (np. ze Sklepu przy starszym instalatorze) ma nieznany schemat —
+/// praca na niej mogłaby ją uszkodzić.
+pub fn ensure_supported(conn: &Connection) -> Result<(), String> {
+    if schema_version(conn)? > LATEST_SCHEMA {
+        return Err(NEWER_SCHEMA.into());
+    }
+    Ok(())
 }
 
 /// Przed migracją istniejącej bazy zapisuje jej kopię obok pliku bazy.

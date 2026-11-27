@@ -44,7 +44,14 @@ pub fn run() {
                 return Err(description.into());
             }
             let db_path = dir.join("biblioteka.sqlite");
-            let db = Database::open(&db_path)?;
+            let db = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(error) => {
+                    // Bez okna z komunikatem program po prostu by się nie uruchomił.
+                    rfd::MessageDialog::new().set_title("Book Studio").set_description(&error).show();
+                    return Err(error.into());
+                }
+            };
             if let Ok(settings) = db.with(infrastructure::store::get_settings) {
                 let _ = std::fs::write(dir.join("locale.txt"), settings.locale);
             }
@@ -58,8 +65,12 @@ pub fn run() {
             });
             commands::allow_assets(app.handle(), app.state::<AppState>().inner());
             let handle = app.handle().clone();
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_secs(60 * 30));
+            // Pierwsze sprawdzenie krótko po starcie (krótkie sesje też dostają kopię), potem co 30 minut.
+            thread::spawn(move || {
+                let mut first = true;
+                loop {
+                thread::sleep(Duration::from_secs(if first { 90 } else { 60 * 30 }));
+                first = false;
                 if let Some(state) = handle.try_state::<AppState>() {
                     let result = state.db.with(|conn| {
                         let settings = infrastructure::store::get_settings(conn)?;
@@ -75,6 +86,7 @@ pub fn run() {
                     if let Err(error) = commands_studio::auto_metadata_backup(state.inner()) {
                         infrastructure::log::write(&state.data_dir, "error", &format!("kopia metadanych: {error}"));
                     }
+                }
                 }
             });
             Ok(())
@@ -154,6 +166,16 @@ pub fn run() {
             commands_studio::save_audio_bookmarks,
             commands_studio::remove_audiobook,
             commands_studio::activity_days,
+            commands_studio::activity_streak,
+            commands_studio::continue_items,
+            commands_studio::missing_books,
+            commands_studio::next_in_series,
+            commands_studio::list_annotations,
+            commands_studio::save_annotation,
+            commands_studio::delete_annotation,
+            commands_studio::export_annotations,
+            commands_studio::lookup_word,
+            commands_studio::set_daily_goal,
             commands_studio::ebook_file,
             commands_studio::save_ebook_position,
             commands_studio::ebook_cover,

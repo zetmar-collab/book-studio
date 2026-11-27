@@ -376,7 +376,9 @@ export type ImportSummary = { added: number; skipped: number; files: number; err
 
 export type LibraryKind = "paper" | "ebook" | "audio";
 
-export type AudioFile = { path: string; title: string; durationMs: number; size: number };
+export type AudioChapter = { title: string; startMs: number };
+
+export type AudioFile = { path: string; title: string; durationMs: number; size: number; chapters?: AudioChapter[] };
 
 export type AudioBookmark = { id: string; name: string; file: number; ms: number; createdAt: string };
 
@@ -413,5 +415,33 @@ export type EbookFile = { id: string; path: string; name: string; format: string
 export type ArchiveReport = { volumes: string[]; files: number; bytes: number };
 export type ArchiveInfo = { volumes: number; createdAt: string | null; files: number; includesLibraryFiles: boolean };
 export type ActivityDay = { day: string; listenMs: number; readMs: number };
+
+export type Streak = { dailyGoalMinutes: number; current: number; longest: number; todayMinutes: number };
+
+export type ContinueItem = {
+  bookId: string;
+  title: string;
+  authors: string[];
+  coverFile: string | null;
+  kind: "audio" | "ebook";
+  digitalId: string | null;
+  progress: number;
+  lastAt: string;
+};
+
+export type SeriesNext = { bookId: string; title: string; seriesName: string; seriesNumber: string | null; hasAudio: boolean; hasDigital: boolean };
+
+export type AnnotationColor = "yellow" | "green" | "blue" | "pink";
+
+export type Annotation = {
+  id: string;
+  digitalId: string;
+  cfi: string;
+  text: string;
+  note: string | null;
+  color: AnnotationColor;
+  createdAt: string;
+  updatedAt: string;
+};
 
 export type ThemeId = "system" | "light" | "dark" | "sepia" | "ocean" | "graphite";

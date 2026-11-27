@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::domain::BookDraft;
+use crate::infrastructure::db::Database;
 use crate::infrastructure::ebook_meta;
 use crate::infrastructure::files::{hash_file, path_within, CANCELLED};
 use crate::infrastructure::importer::{draft_from_row, parse_opf, ImportRow};
@@ -140,11 +141,11 @@ fn walk(root: &Path, library: Option<&Path>) -> (Vec<PathBuf>, bool) {
     (out, truncated)
 }
 
-pub fn scan(conn: &Connection, paths: &StorePaths, root: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<FolderScan, String> {
+pub fn scan(db: &Database, paths: &StorePaths, root: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<FolderScan, String> {
     let root = check_root(root)?;
     let (found, truncated) = walk(&root, paths.library.as_deref());
     let calibre = ebook_meta::calibre_index(&root);
-    let sizes = known_sizes(conn)?;
+    let sizes = db.with(known_sizes)?;
     let total = found.len() as u64;
     let mut files = Vec::new();
     for (index, path) in found.iter().enumerate() {
@@ -157,7 +158,7 @@ pub fn scan(conn: &Connection, paths: &StorePaths, root: &Path, cancel: &AtomicB
         }
         let relative = path.strip_prefix(&root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
         let size = path.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let already = sizes.contains(&size) && hash_file(path).ok().and_then(|hash| store::title_for_hash(conn, &hash).ok()).flatten().is_some();
+        let already = sizes.contains(&size) && hash_file(path).ok().and_then(|hash| db.with(|conn| store::title_for_hash(conn, &hash)).ok()).flatten().is_some();
         let (draft, _) = draft_for_file(path, &root, &calibre);
         files.push(FolderFile {
             relative_path: relative,
@@ -182,7 +183,7 @@ fn read_cover(path: &Path) -> Option<Vec<u8>> {
     crate::infrastructure::metadata::image_type(&bytes).map(|_| bytes)
 }
 
-pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
+pub fn import(db: &Database, paths: &StorePaths, root: &Path, relative_paths: &[String], cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64, &str)) -> Result<TransferReport, String> {
     let root = check_root(root)?;
     if paths.library.is_none() {
         return Err("Najpierw wybierz folder biblioteki w ustawieniach.".into());
@@ -217,7 +218,7 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
                 continue;
             }
         };
-        if store::title_for_hash(conn, &hash)?.is_some() {
+        if db.with(|conn| store::title_for_hash(conn, &hash))?.is_some() {
             report.skipped += 1;
             continue;
         }
@@ -225,14 +226,14 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
         let title = draft.title.clone();
         let cover = cover_file.as_deref().and_then(read_cover).or_else(|| ebook_meta::epub_cover(&source));
         // Gdy taka książka już jest (ten sam tytuł i autor albo ISBN), plik trafia do niej jako kolejny format.
-        let saved = match store::save_book(conn, draft, paths, cover) {
+        let saved = match db.with(|conn| store::save_book(conn, draft, paths, cover)) {
             Ok(saved) => saved,
             Err(error) => {
                 report.notes.push(TransferNote { code: "failed".into(), name: title, detail: error });
                 continue;
             }
         };
-        match store::register_digital(conn, &saved.book_id, &source, paths) {
+        match store::register_digital_db(db, &saved.book_id, &source, paths) {
             Ok(_) => {
                 report.copied += 1;
                 if saved.created {
@@ -242,7 +243,7 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
             Err(error) => {
                 // Pusty wpis bez pliku nie może zostać w katalogu.
                 if saved.created {
-                    let _ = crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id);
+                    let _ = db.with(|conn| crate::infrastructure::catalog::discard_new_book(conn, paths, &saved.book_id));
                 }
                 if error.contains("już przy książce") {
                     report.skipped += 1;
@@ -259,7 +260,6 @@ pub fn import(conn: &Connection, paths: &StorePaths, root: &Path, relative_paths
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infrastructure::db::Database;
 
     #[test]
     fn scans_a_folder_and_imports_picked_files() {
@@ -276,25 +276,25 @@ mod tests {
         let db = Database::open(&dir.join("t.sqlite")).unwrap();
         let paths = StorePaths { library: Some(library.clone()), covers: dir.join("covers") };
         let never = AtomicBool::new(false);
-        db.with(|conn| {
-            let found = scan(conn, &paths, &source, &never, &mut |_, _, _| {})?;
+        (|| -> Result<(), String> {
+            let found = scan(&db, &paths, &source, &never, &mut |_, _, _| {})?;
             assert_eq!(found.files.len(), 2, "{:?}", found.files);
             let solaris = found.files.iter().find(|f| f.title == "Solaris").unwrap();
             assert_eq!(solaris.authors, vec!["Stanisław Lem".to_string()]);
             let tadeusz = found.files.iter().find(|f| f.title == "Pan Tadeusz").unwrap();
             assert_eq!(tadeusz.authors, vec!["Mickiewicz, Adam".to_string()]);
             let picked: Vec<String> = found.files.iter().map(|f| f.relative_path.clone()).collect();
-            let report = import(conn, &paths, &source, &picked, &never, &mut |_, _, _| {})?;
+            let report = import(&db, &paths, &source, &picked, &never, &mut |_, _, _| {})?;
             assert_eq!(report.added, 2);
             assert!(source.join("Mickiewicz, Adam - Pan Tadeusz.pdf").is_file(), "oryginał zostaje");
-            let again = scan(conn, &paths, &source, &never, &mut |_, _, _| {})?;
+            let again = scan(&db, &paths, &source, &never, &mut |_, _, _| {})?;
             assert!(again.files.iter().all(|f| f.already_in_catalog));
-            let repeat = import(conn, &paths, &source, &picked, &never, &mut |_, _, _| {})?;
+            let repeat = import(&db, &paths, &source, &picked, &never, &mut |_, _, _| {})?;
             assert_eq!((repeat.added, repeat.skipped), (0, 2));
-            let escape = import(conn, &paths, &source, &["../t.sqlite".into()], &never, &mut |_, _, _| {})?;
+            let escape = import(&db, &paths, &source, &["../t.sqlite".into()], &never, &mut |_, _, _| {})?;
             assert_eq!(escape.notes.len(), 1);
             Ok(())
-        })
+        })()
         .unwrap();
         let _ = fs::remove_dir_all(dir);
     }
@@ -312,14 +312,14 @@ mod tests {
         let db = Database::open(&dir.join("t.sqlite")).unwrap();
         let paths = StorePaths { library: Some(library.clone()), covers: dir.join("covers") };
         let never = AtomicBool::new(false);
-        db.with(|conn| {
-            let report = import(conn, &paths, &source, &["Lem, Stanisław - Solaris.epub".into()], &never, &mut |_, _, _| {})?;
+        (|| -> Result<(), String> {
+            let report = import(&db, &paths, &source, &["Lem, Stanisław - Solaris.epub".into()], &never, &mut |_, _, _| {})?;
             assert_eq!(report.added, 0);
             assert_eq!(report.notes.len(), 1, "błąd kopiowania trafia do raportu");
-            let live: i64 = conn.query_row("SELECT COUNT(*) FROM books WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+            let live: i64 = db.with(|conn| conn.query_row("SELECT COUNT(*) FROM books WHERE deleted_at IS NULL", [], |r| r.get(0)).map_err(|e| e.to_string())).unwrap();
             assert_eq!(live, 0, "nie może zostać książka bez pliku");
             Ok(())
-        })
+        })()
         .unwrap();
         let _ = fs::remove_dir_all(dir);
     }

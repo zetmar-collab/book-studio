@@ -32,6 +32,11 @@ import type {
   ArchiveReport,
   ArchiveInfo,
   ActivityDay,
+  Streak,
+  ContinueItem,
+  SeriesNext,
+  Annotation,
+  AnnotationColor,
 } from "./types";
 
 export function inDesktop(): boolean {
@@ -43,6 +48,13 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     throw new Error("Ta czynność działa w oknie aplikacji.");
   }
   return invoke<T>(command, args);
+}
+
+async function callRaw<T>(command: string, body: Uint8Array, headers: Record<string, string>): Promise<T> {
+  if (!inDesktop()) {
+    throw new Error("Ta czynność działa w oknie aplikacji.");
+  }
+  return invoke<T>(command, body, { headers });
 }
 
 export const api = {
@@ -124,10 +136,22 @@ export const api = {
   saveAudioBookmarks: (id: string, bookmarks: unknown[]) => call<void>("save_audio_bookmarks", { id, bookmarks }),
   removeAudiobook: (id: string, deleteFiles: boolean) => call<void>("remove_audiobook", { id, deleteFiles }),
   activityDays: () => call<ActivityDay[]>("activity_days"),
+  activityStreak: () => call<Streak>("activity_streak"),
+  setDailyGoal: (minutes: number) => call<Streak>("set_daily_goal", { minutes }),
+  continueItems: () => call<ContinueItem[]>("continue_items"),
+  missingBooks: () => call<string[]>("missing_books"),
+  nextInSeries: (bookId: string) => call<SeriesNext | null>("next_in_series", { bookId }),
+  annotations: (digitalId: string) => call<Annotation[]>("list_annotations", { digitalId }),
+  saveAnnotation: (draft: { id?: string; digitalId: string; cfi: string; text?: string; note?: string | null; color?: AnnotationColor }) =>
+    call<Annotation>("save_annotation", { draft: { id: null, text: "", note: null, color: null, ...draft } }),
+  deleteAnnotation: (id: string) => call<void>("delete_annotation", { id }),
+  exportAnnotations: (digitalId: string) => call<string | null>("export_annotations", { digitalId }),
+  lookupWord: (text: string, mode: "dictionary" | "translate", locale: string) => call<void>("lookup_word", { text, mode, locale }),
   ebookFile: (id: string) => call<EbookFile>("ebook_file", { id }),
   saveEbookPosition: (id: string, location: string | null, fraction: number | null, minutes?: number) =>
     call<void>("save_ebook_position", { id, location, fraction, minutes: minutes ?? null }),
-  ebookCover: (bookId: string, data: number[]) => call<boolean>("ebook_cover", { bookId, data }),
+  // Surowe bajty w treści wywołania (bez zamiany na tablicę liczb JSON), identyfikator w nagłówku.
+  ebookCover: (bookId: string, data: Uint8Array) => callRaw<boolean>("ebook_cover", data, { "book-id": bookId }),
   readerSettings: (value?: unknown) => call<Record<string, unknown>>("reader_settings", { value: value ?? null }),
   backupMetadata: (folder?: string) => call<string>("backup_metadata", { folder: folder ?? null }),
   restoreMetadata: (path: string) => call<string>("restore_metadata", { path }),

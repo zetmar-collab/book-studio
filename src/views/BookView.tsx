@@ -5,7 +5,7 @@ import { formatDuration } from "../i18n-studio";
 import { useI18n } from "../i18n";
 import { lines } from "../text";
 import { useUi } from "../ui";
-import { errorText, type Audiobook, type BookDetails, type Shelf } from "../types";
+import { errorText, type Audiobook, type BookDetails, type SeriesNext, type Shelf } from "../types";
 import { isOverdue } from "./LibraryView";
 
 type Form = {
@@ -81,11 +81,12 @@ type BookViewProps = {
   onSend: (id: string) => void;
   onRead: (digitalId: string, title: string) => void;
   onListen: (bookId: string) => void;
+  onOpenBook: (bookId: string) => void;
 };
 
 const READABLE = ["epub", "pdf", "mobi", "azw", "azw3", "fb2", "cbz"];
 
-export function BookView({ id, shelves, onBack, onChanged, onDirty, onDeleted, onSend, onRead, onListen }: BookViewProps) {
+export function BookView({ id, shelves, onBack, onChanged, onDirty, onDeleted, onSend, onRead, onListen, onOpenBook }: BookViewProps) {
   const { t, shelfName } = useI18n();
   const { confirm, notify } = useUi();
   const [details, setDetails] = useState<BookDetails | null>(null);
@@ -97,6 +98,7 @@ export function BookView({ id, shelves, onBack, onChanged, onDirty, onDeleted, o
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
   const [audiobook, setAudiobook] = useState<Audiobook | null>(null);
+  const [seriesNext, setSeriesNext] = useState<SeriesNext | null>(null);
 
   const load = useCallback(async () => {
     const next = await api.getBook(id);
@@ -107,6 +109,7 @@ export function BookView({ id, shelves, onBack, onChanged, onDirty, onDeleted, o
     setNotes(next.progress[0]?.notes ?? "");
     setCover(await api.cover(id).catch(() => null));
     setAudiobook(await api.audiobook(id).catch(() => null));
+    setSeriesNext(await api.nextInSeries(id).catch(() => null));
   }, [id]);
 
   useEffect(() => {
@@ -382,6 +385,16 @@ export function BookView({ id, shelves, onBack, onChanged, onDirty, onDeleted, o
         {t("addFile")}
       </button>
       <button type="button" onClick={() => onSend(current.book.id)} className="ml-2 border border-rule px-4 py-2">{t("sendThisBook")}</button>
+
+      {seriesNext ? (
+        <div className="mt-10 flex flex-wrap items-center gap-3 border-l-2 border-moss bg-sheet px-4 py-3 dark:bg-night-sheet">
+          <span className="flex-1">
+            {t("seriesNextTitle")}: <strong>{seriesNext.title}</strong> ({seriesNext.seriesName}{seriesNext.seriesNumber ? ` ${seriesNext.seriesNumber}` : ""})
+          </span>
+          {seriesNext.hasAudio ? <button type="button" className="bg-binding px-3 py-1 text-sheet" onClick={() => onListen(seriesNext.bookId)}>▶ {t("listenAction")}</button> : null}
+          <button type="button" className="border border-rule px-3 py-1 dark:border-night-rule" onClick={() => onOpenBook(seriesNext.bookId)}>{t("seriesNextOpen")}</button>
+        </div>
+      ) : null}
 
       <h2 className="mt-10 font-display text-3xl">{t("audioSection")}</h2>
       {audiobook ? (

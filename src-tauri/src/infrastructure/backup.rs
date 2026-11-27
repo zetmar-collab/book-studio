@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::domain::{BackupRow, Settings};
 use crate::infrastructure::db::now;
 use crate::infrastructure::files::copy_tree;
-use crate::infrastructure::store::{self, record_backup};
+use crate::infrastructure::store::record_backup;
 
 pub fn backup_database(conn: &Connection, settings: &Settings, kind: &str) -> Result<BackupRow, String> {
     let dir = backup_dir(settings)?;
@@ -26,7 +26,8 @@ pub fn backup_database(conn: &Connection, settings: &Settings, kind: &str) -> Re
     }
     target.close().map_err(|(_, e)| e.to_string())?;
     let checksum = file_sha256(&destination)?;
-    fs::write(destination.with_extension("sha256"), &checksum).map_err(|e| e.to_string())?;
+    // Suma obok kopii jako `plik.sqlite.sha256` — tam szukają jej przywracanie i porządkowanie.
+    fs::write(checksum_path(&destination), &checksum).map_err(|e| e.to_string())?;
     prune(&dir, kind)?;
     let row = BackupRow {
         id: Uuid::new_v4().to_string(),
@@ -43,7 +44,13 @@ pub fn backup_database(conn: &Connection, settings: &Settings, kind: &str) -> Re
     Ok(row)
 }
 
-pub fn backup_files(conn: &Connection, settings: &Settings, progress: &mut dyn FnMut(u64, u64, &str), cancel: &AtomicBool) -> Result<BackupRow, String> {
+/// Plik sumy kontrolnej kopii.
+fn checksum_path(backup: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", backup.display()))
+}
+
+/// Kopiuje pliki biblioteki bez dostępu do bazy (wpis zapisuje wywołujący, krótko, pod blokadą).
+pub fn backup_files(settings: &Settings, progress: &mut dyn FnMut(u64, u64, &str), cancel: &AtomicBool) -> Result<BackupRow, String> {
     let library = settings.library_dir.clone().ok_or_else(|| "Najpierw wybierz katalog biblioteki.".to_string())?;
     let dir = backup_dir(settings)?.join("pliki");
     let started = now();
@@ -59,7 +66,6 @@ pub fn backup_files(conn: &Connection, settings: &Settings, progress: &mut dyn F
         checksum: None,
         error_message: None,
     };
-    record_backup(conn, &row)?;
     Ok(row)
 }
 
@@ -84,9 +90,10 @@ pub fn restore_database(app_conn: &mut Connection, backup_path: &Path, data_dir:
     if !backup_path.exists() {
         return Err("Nie ma takiego pliku kopii.".into());
     }
-    let checksum_path = PathBuf::from(format!("{}.sha256", backup_path.display()));
-    if checksum_path.exists() {
-        let expected = fs::read_to_string(&checksum_path).map_err(|e| e.to_string())?;
+    // Starsze wersje zapisywały sumę jako `plik.sha256` (bez `.sqlite`) — sprawdzamy obie.
+    let checksum_file = [checksum_path(backup_path), backup_path.with_extension("sha256")].into_iter().find(|path| path.exists());
+    if let Some(checksum_file) = checksum_file {
+        let expected = fs::read_to_string(&checksum_file).map_err(|e| e.to_string())?;
         let actual = file_sha256(backup_path)?;
         if expected.trim() != actual {
             return Err("Suma kontrolna kopii się nie zgadza. Przywracanie zostało zatrzymane.".into());
@@ -99,6 +106,7 @@ pub fn restore_database(app_conn: &mut Connection, backup_path: &Path, data_dir:
     if looks_like_library < 2 {
         return Err("Ten plik nie jest kopią bazy Book Studio.".into());
     }
+    crate::infrastructure::db::ensure_supported(&source)?;
     let safety = safety_copy(app_conn, data_dir)?;
     {
         let backup = rusqlite::backup::Backup::new(&source, app_conn).map_err(|e| e.to_string())?;
@@ -179,7 +187,8 @@ fn prune(dir: &Path, kind: &str) -> Result<(), String> {
         let overflow = files.len().saturating_sub(keep);
         for path in files.iter().take(overflow) {
             let _ = fs::remove_file(path);
-            let _ = fs::remove_file(PathBuf::from(format!("{}.sha256", path.display())));
+            let _ = fs::remove_file(checksum_path(path));
+            let _ = fs::remove_file(path.with_extension("sha256"));
         }
     }
     Ok(())
@@ -199,10 +208,10 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub fn write_export(conn: &Connection, folder: &Path, library: Option<&Path>, progress: &mut dyn FnMut(u64, u64, &str), cancel: &AtomicBool) -> Result<(), String> {
+/// Zapisuje eksport z gotowej migawki (pobranej krótko pod blokadą bazy) i kopiuje pliki już bez blokady.
+pub fn write_export(snap: &crate::domain::Snapshot, folder: &Path, library: Option<&Path>, progress: &mut dyn FnMut(u64, u64, &str), cancel: &AtomicBool) -> Result<(), String> {
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let snap = store::snapshot(conn)?;
-    let json = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(snap).map_err(|e| e.to_string())?;
     fs::write(folder.join("library.json"), json).map_err(|e| e.to_string())?;
     if let Some(library) = library {
         copy_tree(library, &folder.join("files"), progress, cancel)?;
@@ -230,7 +239,7 @@ mod tests {
     use super::*;
     use crate::domain::BookDraft;
     use crate::infrastructure::db::Database;
-    use crate::infrastructure::store::{save_book, StorePaths};
+    use crate::infrastructure::store::{self, save_book, StorePaths};
 
     fn draft() -> BookDraft {
         BookDraft {

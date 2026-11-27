@@ -7,7 +7,7 @@ use tauri::AppHandle;
 
 use crate::commands::{allow_assets, emit, log_error, paths, run, JobGuard, Res};
 use crate::domain::BookDraft;
-use crate::infrastructure::{archive, audio, backup, store};
+use crate::infrastructure::{activity, annotations, archive, audio, backup, home, store};
 use crate::AppState;
 
 #[tauri::command]
@@ -99,6 +99,7 @@ pub async fn add_audiobook(app: AppHandle, book_id: Option<String>, source_path:
                 return Err(error);
             }
         };
+        let existed = plan.target_dir.exists();
         let mut progress = |current, total, label: &str| emit(app, "audio", current, total, label, false);
         let copied = audio::copy_files(&source, &plan.target_dir, &mut progress, &state.cancel);
         emit(app, "audio", 1, 1, "Gotowe", true);
@@ -107,6 +108,12 @@ pub async fn add_audiobook(app: AppHandle, book_id: Option<String>, source_path:
             Err(error) => {
                 if created {
                     let _ = state.db.with(|conn| store::delete_book(conn, &book_id));
+                }
+                // Przerwane kopiowanie nie zostawia w bibliotece osieroconych plików.
+                if !existed {
+                    if let Some(library) = paths.library.as_deref() {
+                        audio::remove_copied_dir(library, &plan.target_dir);
+                    }
                 }
                 return log_error(state, "audiobook", Err(error));
             }
@@ -156,36 +163,57 @@ pub async fn remove_audiobook(app: AppHandle, id: String, delete_files: bool) ->
     .await
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivityDay {
-    pub day: String,
-    pub listen_ms: i64,
-    pub read_ms: i64,
-}
-
 /// Czas słuchania i czytania z ostatnich dni (do statystyk).
 #[tauri::command]
-pub async fn activity_days(app: AppHandle) -> Res<Vec<ActivityDay>> {
-    run(app, |_, state| {
+pub async fn activity_days(app: AppHandle) -> Res<Vec<activity::ActivityDay>> {
+    run(app, |_, state| state.db.with(|conn| activity::days(conn, 400))).await
+}
+
+/// Seria dni z aktywnością i dzienny cel.
+#[tauri::command]
+pub async fn activity_streak(app: AppHandle) -> Res<activity::Streak> {
+    run(app, |_, state| state.db.with(activity::streak)).await
+}
+
+#[tauri::command]
+pub async fn set_daily_goal(app: AppHandle, minutes: i64) -> Res<activity::Streak> {
+    run(app, move |_, state| {
         state.db.with(|conn| {
-            let mut days: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
-            for (day, ms) in audio::listening_days(conn)? {
-                days.entry(day).or_default().0 += ms;
-            }
-            let mut stmt = conn
-                .prepare("SELECT key, value FROM app_settings WHERE key LIKE 'read_day:%' ORDER BY key DESC LIMIT 400")
-                .map_err(crate::infrastructure::db::map_sql)?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-                .map_err(crate::infrastructure::db::map_sql)?;
-            for (key, value) in rows.flatten() {
-                days.entry(key.trim_start_matches("read_day:").to_string()).or_default().1 += value.parse::<i64>().unwrap_or(0);
-            }
-            Ok(days.into_iter().rev().map(|(day, (listen_ms, read_ms))| ActivityDay { day, listen_ms, read_ms }).collect())
+            activity::set_daily_goal(conn, minutes)?;
+            activity::streak(conn)
         })
     })
     .await
+}
+
+// ---------- Panel „Kontynuuj”, brakujące pliki, seria ----------
+
+#[tauri::command]
+pub async fn continue_items(app: AppHandle) -> Res<Vec<home::ContinueItem>> {
+    run(app, |_, state| {
+        let paths = paths(state)?;
+        state.db.with(|conn| home::continue_items(conn, &paths, 8))
+    })
+    .await
+}
+
+/// Książki, których pliku nie ma na dysku (np. odłączony dysk zewnętrzny).
+#[tauri::command]
+pub async fn missing_books(app: AppHandle) -> Res<Vec<String>> {
+    run(app, |_, state| {
+        let paths = paths(state)?;
+        if paths.library.is_none() {
+            return Ok(Vec::new());
+        }
+        let targets = state.db.with(|conn| home::file_targets(conn, &paths))?;
+        Ok(home::missing_books(&targets))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn next_in_series(app: AppHandle, book_id: String) -> Res<Option<home::SeriesNext>> {
+    run(app, move |_, state| state.db.with(|conn| home::next_in_series(conn, &book_id))).await
 }
 
 // ---------- Czytnik e-booków ----------
@@ -245,14 +273,7 @@ pub async fn save_ebook_position(app: AppHandle, id: String, location: Option<St
             )
             .map_err(crate::infrastructure::db::map_sql)?;
             let read_ms = (minutes.unwrap_or(0.0).clamp(0.0, 60.0) * 60_000.0) as i64;
-            if read_ms > 0 {
-                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-                conn.execute(
-                    "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT)",
-                    rusqlite::params![format!("read_day:{day}"), read_ms.to_string()],
-                )
-                .map_err(crate::infrastructure::db::map_sql)?;
-            }
+            activity::add_read(conn, read_ms)?;
             Ok(())
         })
     })
@@ -261,7 +282,17 @@ pub async fn save_ebook_position(app: AppHandle, id: String, location: Option<St
 
 /// Okładka wyciągnięta z e-booka przez czytnik — zapisywana tylko, gdy książka jeszcze jej nie ma.
 #[tauri::command]
-pub async fn ebook_cover(app: AppHandle, book_id: String, data: Vec<u8>) -> Res<bool> {
+pub async fn ebook_cover(app: AppHandle, request: tauri::ipc::Request<'_>) -> Res<bool> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("Nieprawidłowe dane okładki.".into());
+    };
+    let data = data.clone();
+    let book_id = request
+        .headers()
+        .get("book-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| "Nieprawidłowe dane okładki.".to_string())?;
     run(app, move |_, state| {
         let paths = paths(state)?;
         state.db.with(|conn| {
@@ -294,6 +325,82 @@ pub async fn reader_settings(app: AppHandle, value: Option<serde_json::Value>) -
         })
     })
     .await
+}
+
+// ---------- Notatki w czytniku i słownik ----------
+
+#[tauri::command]
+pub async fn list_annotations(app: AppHandle, digital_id: String) -> Res<Vec<annotations::Annotation>> {
+    run(app, move |_, state| state.db.with(|conn| annotations::list(conn, &digital_id))).await
+}
+
+#[tauri::command]
+pub async fn save_annotation(app: AppHandle, draft: annotations::AnnotationDraft) -> Res<annotations::Annotation> {
+    run(app, move |_, state| state.db.with(|conn| annotations::save(conn, draft))).await
+}
+
+#[tauri::command]
+pub async fn delete_annotation(app: AppHandle, id: String) -> Res<()> {
+    run(app, move |_, state| state.db.with(|conn| annotations::delete(conn, &id))).await
+}
+
+/// Zapisuje notatki e-booka jako Markdown w pliku wskazanym przez użytkownika.
+#[tauri::command]
+pub async fn export_annotations(app: AppHandle, digital_id: String) -> Res<Option<String>> {
+    let id = digital_id.clone();
+    let (title, authors, items) = run(app.clone(), move |_, state| {
+        state.db.with(|conn| {
+            let (title, authors_raw): (String, String) = conn
+                .query_row(
+                    "SELECT b.title, b.authors FROM digital_copies d JOIN book_editions e ON e.id = d.book_edition_id JOIN books b ON b.id = e.book_id WHERE d.id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| "Nie ma takiego e-booka.".to_string())?;
+            let authors = store::parse_string_list(&authors_raw, &title);
+            Ok((title, authors, annotations::list(conn, &id)?))
+        })
+    })
+    .await?;
+    let text = annotations::to_markdown(&title, &authors, &items);
+    let stem = crate::domain::safe_component(&title);
+    let picked = rfd::AsyncFileDialog::new().set_file_name(format!("{stem} - notatki.md")).add_filter("Markdown", &["md"]).save_file().await;
+    let Some(file) = picked else { return Ok(None) };
+    let target = file.path().to_path_buf();
+    crate::infrastructure::files::write_atomic(&target, text.as_bytes())?;
+    Ok(Some(target.display().to_string()))
+}
+
+/// Otwiera słownik (Wikisłownik) albo tłumacza z zaznaczonym słowem w przeglądarce. Adresy są stałe,
+/// a zaznaczenie trafia do nich zakodowane — nic innego z biblioteki nie wychodzi.
+#[tauri::command]
+pub async fn lookup_word(app: AppHandle, text: String, mode: String, locale: String) -> Res<()> {
+    run(app, move |_, _| {
+        let word: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        if word.is_empty() {
+            return Err("Podaj słowo do sprawdzenia.".into());
+        }
+        let encoded = percent_encode(&word);
+        let lang = if locale == "en" { "en" } else { "pl" };
+        let url = if mode == "translate" {
+            format!("https://translate.google.com/?sl=auto&tl={lang}&text={encoded}")
+        } else {
+            format!("https://{lang}.wiktionary.org/wiki/Special:Search?search={encoded}")
+        };
+        open::that_detached(url).map_err(|e| format!("Nie można otworzyć pliku: {e}"))
+    })
+    .await
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 // ---------- Kopie metadanych i archiwum ----------
@@ -367,10 +474,8 @@ pub async fn create_archive(app: AppHandle, folder: Option<String>, volume_mb: u
         };
         let paths = paths(state)?;
         let volume = volume_mb.clamp(1, 1_000_000) * 1024 * 1024;
-        let result = state.db.with(|conn| {
-            let mut progress = |current, total, label: &str| emit(app, "archive", current, total, label, false);
-            archive::create_archive(conn, paths.library.as_deref(), &paths.covers, &target, volume, include_files, &mut progress, &state.cancel)
-        });
+        let mut progress = |current, total, label: &str| emit(app, "archive", current, total, label, false);
+        let result = archive::create_archive(&state.db, paths.library.as_deref(), &paths.covers, &target, volume, include_files, &mut progress, &state.cancel);
         emit(app, "archive", 1, 1, "Gotowe", true);
         log_error(state, "archiwum", result)
     })
@@ -387,21 +492,24 @@ pub async fn restore_archive(app: AppHandle, path: String) -> Res<String> {
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        let mut progress = |current, total, label: &str| emit(app, "restore", current, total, label, false);
-        let extracted = archive::extract_archive(Path::new(&path), paths.library.as_deref(), &paths.covers, &mut progress, &state.cancel);
-        emit(app, "restore", 1, 1, "Gotowe", true);
-        let temp_db = log_error(state, "przywracanie archiwum", extracted)?;
         let library = paths.library.clone();
-        let result = state.db.with_mut(|conn| {
-            let safety = backup::restore_database(conn, &temp_db, &state.data_dir)?;
-            // Baza z archiwum pamięta folder biblioteki z innego komputera: zostawiamy bieżący.
-            if let Some(lib) = &library {
-                store::put_setting(conn, "library_dir", &lib.display().to_string())?;
-            }
+        let outcome = (|| -> Res<PathBuf> {
+            let mut progress = |current, total, label: &str| emit(app, "restore", current, total, label, false);
+            let extracted = archive::extract_archive(Path::new(&path), paths.library.as_deref(), &paths.covers, &mut progress, &state.cancel)?;
+            // Najpierw baza: gdy się nie uda, rozpakowane pliki są wyrzucane, a biblioteka zostaje nietknięta.
+            let safety = state.db.with_mut(|conn| {
+                let safety = backup::restore_database(conn, &extracted.database, &state.data_dir)?;
+                // Baza z archiwum pamięta folder biblioteki z innego komputera: zostawiamy bieżący.
+                if let Some(lib) = &library {
+                    store::put_setting(conn, "library_dir", &lib.display().to_string())?;
+                }
+                Ok(safety)
+            })?;
+            extracted.commit(&mut progress)?;
             Ok(safety)
-        });
-        let _ = fs::remove_file(&temp_db);
-        let safety = log_error(state, "przywracanie archiwum", result)?;
+        })();
+        emit(app, "restore", 1, 1, "Gotowe", true);
+        let safety = log_error(state, "przywracanie archiwum", outcome)?;
         allow_assets(app, state);
         Ok(safety.display().to_string())
     })

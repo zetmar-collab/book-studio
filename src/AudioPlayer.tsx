@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, fileSrc } from "./api";
 import { useI18n } from "./i18n";
 import { formatDuration } from "./i18n-studio";
-import { errorText, type Audiobook, type AudioBookmark } from "./types";
+import { audioSecondsToSave, chapterAt } from "./playback";
+import { errorText, type Audiobook, type AudioBookmark, type SeriesNext } from "./types";
 
 const SPEEDS = [0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const SLEEP = [0, 15, 30, 45, 60, 90];
@@ -13,6 +14,8 @@ type Props = {
   autoplay: boolean;
   onClose: () => void;
   onChanged: () => void;
+  onListenBook: (bookId: string) => void;
+  onOpenBook: (bookId: string) => void;
 };
 
 function joinPath(base: string, relative: string): string {
@@ -20,7 +23,7 @@ function joinPath(base: string, relative: string): string {
 }
 
 /** Odtwarzacz audiobooka: jeden element <audio>, pliki jako rozdziały, czas liczony dla całej książki. */
-export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
+export function AudioPlayer({ bookId, autoplay, onClose, onChanged, onListenBook, onOpenBook }: Props) {
   const { t } = useI18n();
   const audio = useRef<HTMLAudioElement | null>(null);
   const [book, setBook] = useState<Audiobook | null>(null);
@@ -39,6 +42,7 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
   const [sleepChapter, setSleepChapter] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState<string | null>(null);
+  const [seriesNext, setSeriesNext] = useState<SeriesNext | null>(null);
   const pendingSeek = useRef<number | null>(null);
   const listened = useRef(0);
   const lastTick = useRef<number | null>(null);
@@ -93,21 +97,22 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
   const save = useCallback(
     (extra?: { finished?: boolean }) => {
       if (!book) return;
+      const seconds = audioSecondsToSave(audio.current, pendingSeek.current);
+      if (seconds === null) return;
       const delta = Math.round(listened.current);
       listened.current = 0;
-      const element = audio.current;
       void api
         .saveAudioPosition({
           id: book.id,
           positionFile: fileIndex,
-          positionMs: Math.round((element?.currentTime ?? time) * 1000),
+          positionMs: Math.round(seconds * 1000),
           speed,
           listenedDeltaMs: delta,
           finished: extra?.finished,
         })
         .catch(() => {});
     },
-    [book, fileIndex, speed, time],
+    [book, fileIndex, speed],
   );
 
   // Zapis co kilka sekund i przy zamknięciu.
@@ -145,22 +150,31 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
     return () => window.clearInterval(timer);
   }, [sleepEnd]);
 
-  // Klawisze multimedialne i panel systemu (Media Session).
+  // Funkcje dla obsługi klawiszy i Media Session — rejestrowanych raz, a nie przy każdym timeupdate.
+  const actions = useRef({ skip: (_s: number) => {}, goToFile: (_i: number, _s: number) => {}, toggle: () => {}, addBookmark: () => {}, prevTrack: () => {}, nextTrack: () => {} });
+
+  // Opis w panelu systemu: tylko gdy zmieni się książka albo rozdział.
+  const chapterTitle = file?.title ?? "";
   useEffect(() => {
     if (!("mediaSession" in navigator) || !book) return;
-    navigator.mediaSession.metadata = new MediaMetadata({ title, artist: author, album: file?.title ?? "", artwork: cover ? [{ src: cover }] : [] });
+    navigator.mediaSession.metadata = new MediaMetadata({ title, artist: author, album: chapterTitle, artwork: cover ? [{ src: cover }] : [] });
+  }, [book, title, author, chapterTitle, cover]);
+
+  // Klawisze multimedialne (Media Session).
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || !book) return;
     navigator.mediaSession.setActionHandler("play", () => void audio.current?.play());
     navigator.mediaSession.setActionHandler("pause", () => audio.current?.pause());
-    navigator.mediaSession.setActionHandler("seekbackward", () => skip(-30));
-    navigator.mediaSession.setActionHandler("seekforward", () => skip(30));
-    navigator.mediaSession.setActionHandler("previoustrack", () => goToFile(fileIndex - 1, 0));
-    navigator.mediaSession.setActionHandler("nexttrack", () => goToFile(fileIndex + 1, 0));
+    navigator.mediaSession.setActionHandler("seekbackward", () => actions.current.skip(-30));
+    navigator.mediaSession.setActionHandler("seekforward", () => actions.current.skip(30));
+    navigator.mediaSession.setActionHandler("previoustrack", () => actions.current.prevTrack());
+    navigator.mediaSession.setActionHandler("nexttrack", () => actions.current.nextTrack());
     return () => {
       for (const action of ["play", "pause", "seekbackward", "seekforward", "previoustrack", "nexttrack"] as MediaSessionAction[]) {
         navigator.mediaSession.setActionHandler(action, null);
       }
     };
-  });
+  }, [book]);
 
   function goToFile(index: number, seconds: number, play = playing) {
     if (!book || index < 0 || index >= book.files.length) return;
@@ -229,6 +243,27 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
     persistBookmarks([...bookmarks, { id: crypto.randomUUID(), name, file: fileIndex, ms: Math.round(time * 1000), createdAt: new Date().toISOString() }]);
   }
 
+  /** Poprzedni/następny rozdział: w pliku M4B według znaczników, inaczej poprzedni/następny plik. */
+  function prevTrack() {
+    if (currentChapter > 0 && time * 1000 - fileChapters[currentChapter].startMs < 3000) {
+      goToFile(fileIndex, fileChapters[currentChapter - 1].startMs / 1000);
+    } else if (currentChapter > 0) {
+      goToFile(fileIndex, fileChapters[currentChapter].startMs / 1000);
+    } else {
+      goToFile(fileIndex - 1, 0);
+    }
+  }
+
+  function nextTrack() {
+    if (fileChapters.length && currentChapter + 1 < fileChapters.length) {
+      goToFile(fileIndex, fileChapters[currentChapter + 1].startMs / 1000);
+    } else {
+      goToFile(fileIndex + 1, 0);
+    }
+  }
+
+  actions.current = { skip, goToFile, toggle, addBookmark, prevTrack, nextTrack };
+
   // Skróty: spacja, strzałki — tylko gdy fokus nie jest w polu tekstowym.
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -237,19 +272,24 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
       if (document.querySelector("[data-ebook-reader]")) return;
       if (event.code === "Space" && !event.ctrlKey) {
         event.preventDefault();
-        toggle();
+        actions.current.toggle();
       } else if (event.ctrlKey && event.key === "ArrowRight") {
-        skip(30);
+        actions.current.skip(30);
       } else if (event.ctrlKey && event.key === "ArrowLeft") {
-        skip(-30);
+        actions.current.skip(-30);
       } else if (event.ctrlKey && event.key.toLowerCase() === "b") {
         event.preventDefault();
-        addBookmark();
+        actions.current.addBookmark();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
+
+  // Rozdział wewnątrz pliku (M4B): ostatni znacznik przed bieżącym miejscem.
+  const fileChapters = file?.chapters ?? [];
+  const currentChapter = chapterAt(fileChapters, time * 1000);
+  const chapterLabel = currentChapter >= 0 ? fileChapters[currentChapter].title : file?.title ?? "";
 
   const totalMs = offsets.total || book?.totalMs || 0;
   const remaining = Math.max(0, totalMs - positionMs);
@@ -299,19 +339,26 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
             save();
           }}
           onEnded={() => {
-            if (sleepChapter) {
+            const last = !book || fileIndex + 1 >= book.files.length;
+            if (sleepChapter && !last) {
               setSleepChapter(false);
               setSleepMin(0);
               shouldPlay.current = false;
               goToFile(fileIndex + 1, 0, false);
               return;
             }
-            if (book && fileIndex + 1 < book.files.length) {
+            if (sleepChapter) {
+              setSleepChapter(false);
+              setSleepMin(0);
+            }
+            if (!last) {
               goToFile(fileIndex + 1, 0, true);
             } else {
               setPlaying(false);
               save({ finished: true });
               onChanged();
+              // Koniec książki: propozycja kolejnego tomu serii.
+              api.nextInSeries(bookId).then(setSeriesNext).catch(() => setSeriesNext(null));
             }
           }}
           onError={() => setError(t("audioFileError"))}
@@ -328,6 +375,22 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
                     <span className="truncate">{index + 1}. {item.title}</span>
                     <span className="shrink-0 tabular-nums text-sheet/70">{formatDuration(durations[index] ?? item.durationMs)}</span>
                   </button>
+                  {item.chapters?.length ? (
+                    <ol className="ml-4 border-l border-sheet/20 pl-2" aria-label={t("audioFileChapters")}>
+                      {item.chapters.map((mark, markIndex) => (
+                        <li key={`${mark.startMs}-${markIndex}`}>
+                          <button
+                            type="button"
+                            onClick={() => goToFile(index, mark.startMs / 1000, true)}
+                            className={`flex w-full justify-between gap-3 rounded-sm px-2 py-0.5 text-left text-xs hover:bg-sheet/10 ${index === fileIndex && currentChapter === markIndex ? "bg-sheet/15" : ""}`}
+                          >
+                            <span className="truncate">{mark.title}</span>
+                            <span className="shrink-0 tabular-nums text-sheet/70">{formatDuration(mark.startMs)}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  ) : null}
                 </li>
               ))}
             </ol>
@@ -364,14 +427,14 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
         {cover ? <img src={cover} alt="" className="h-12 w-9 shrink-0 object-cover" /> : <span className="h-12 w-9 shrink-0 bg-sheet/15" aria-hidden />}
         <div className="min-w-0 w-48">
           <p className="truncate font-display text-lg leading-tight">{title || "…"}</p>
-          <p className="truncate text-xs text-sheet/75">{file ? `${fileIndex + 1}/${book?.files.length} · ${file.title}` : author}</p>
+          <p className="truncate text-xs text-sheet/75">{file ? `${fileIndex + 1}/${book?.files.length} · ${chapterLabel}` : author}</p>
         </div>
         <div className="flex items-center gap-1" role="group">
-          <button type="button" className={button} disabled={!book || fileIndex === 0} onClick={() => goToFile(fileIndex - 1, 0)} title={t("audioPrev")} aria-label={t("audioPrev")}>⏮</button>
+          <button type="button" className={button} disabled={!book || (fileIndex === 0 && currentChapter <= 0)} onClick={prevTrack} title={t("audioPrev")} aria-label={t("audioPrev")}>⏮</button>
           <button type="button" className={button} disabled={!src} onClick={() => skip(-30)} title={t("audioBack")} aria-label={t("audioBack")}>↺30</button>
           <button type="button" className="rounded-full bg-sheet px-4 py-2 text-binding disabled:opacity-40" disabled={!src} onClick={toggle} aria-label={playing ? t("audioPause") : t("audioPlay")}>{playing ? "❚❚" : "▶"}</button>
           <button type="button" className={button} disabled={!src} onClick={() => skip(30)} title={t("audioForward")} aria-label={t("audioForward")}>30↻</button>
-          <button type="button" className={button} disabled={!book || fileIndex + 1 >= (book?.files.length ?? 0)} onClick={() => goToFile(fileIndex + 1, 0)} title={t("audioNext")} aria-label={t("audioNext")}>⏭</button>
+          <button type="button" className={button} disabled={!book || (fileIndex + 1 >= (book?.files.length ?? 0) && currentChapter + 1 >= fileChapters.length)} onClick={nextTrack} title={t("audioNext")} aria-label={t("audioNext")}>⏭</button>
         </div>
         <div className="flex min-w-[220px] flex-1 items-center gap-2 text-xs tabular-nums">
           <span>{formatDuration(positionMs)}</span>
@@ -410,6 +473,14 @@ export function AudioPlayer({ bookId, autoplay, onClose, onChanged }: Props) {
         <button type="button" className={button} onClick={() => setExpanded(!expanded)} aria-expanded={expanded} title={t("audioExpand")} aria-label={t("audioExpand")}>{expanded ? "▾" : "▴"}</button>
         <button type="button" className={button} onClick={() => { save(); onClose(); }} title={t("audioClose")} aria-label={t("audioClose")}>✕</button>
       </div>
+      {seriesNext ? (
+        <div className="flex flex-wrap items-center gap-3 px-4 pb-2 text-sm" role="status">
+          <span className="flex-1">{t("seriesNextTitle")}: <strong>{seriesNext.title}</strong></span>
+          {seriesNext.hasAudio ? <button type="button" className="rounded-sm bg-sheet px-3 py-1 text-binding" onClick={() => onListenBook(seriesNext.bookId)}>▶ {t("listenAction")}</button> : null}
+          <button type="button" className={button} onClick={() => onOpenBook(seriesNext.bookId)}>{t("seriesNextOpen")}</button>
+          <button type="button" className={button} onClick={() => setSeriesNext(null)} aria-label={t("hide")}>✕</button>
+        </div>
+      ) : null}
       {error ? <p className="px-4 pb-2 text-sm text-[#ffd7d2]" role="alert">{error}</p> : null}
     </div>
   );

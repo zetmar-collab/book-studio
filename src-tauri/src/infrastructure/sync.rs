@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::domain::{BookRecord, Settings, ShelfRecord, Snapshot, SyncReport};
+use crate::infrastructure::db::Database;
 use crate::infrastructure::db::{map_sql, now};
 use crate::infrastructure::files::{copy_tree, safe_relative, write_atomic, CANCELLED};
 use crate::infrastructure::store::{self, StorePaths};
@@ -88,11 +89,9 @@ pub fn sync_folder(
         }
     }
     write_snapshot(base_path, &next_base)?;
-    if let Some(library) = &paths.library {
-        let remote_files = folder.join("files");
-        copy_tree(&remote_files, library, &mut |_, _, _| {}, cancel)?;
-        copy_tree(library, &remote_files, &mut |_, _, _| {}, cancel)?;
-    }
+    let _ = paths;
+    // Postęp (audiobooki, miejsca w e-bookach, notatki) po wpisach książek, żeby nowe książki już były.
+    crate::infrastructure::progress_sync::sync(conn, folder)?;
     let message = if conflicts > 0 {
         "Są konflikty do rozstrzygnięcia.".to_string()
     } else if skipped > 0 {
@@ -101,6 +100,30 @@ pub fn sync_folder(
         "Synchronizacja zakończona.".to_string()
     };
     Ok(SyncReport { pushed, pulled, conflicts, skipped, message })
+}
+
+/// Synchronizacja z folderem: wpisy pod blokadą bazy (szybko, same dane), pliki książek już bez niej.
+pub fn sync_folder_db(
+    db: &Database,
+    folder: &Path,
+    base_path: &Path,
+    paths: &StorePaths,
+    progress: &mut dyn FnMut(u64, u64, &str),
+    cancel: &AtomicBool,
+) -> Result<SyncReport, String> {
+    let report = db.with(|conn| sync_folder(conn, folder, base_path, paths, progress, cancel))?;
+    sync_files(folder, paths, progress, cancel)?;
+    Ok(report)
+}
+
+/// Pliki książek w obie strony: z folderu synchronizacji do biblioteki i z powrotem.
+fn sync_files(folder: &Path, paths: &StorePaths, progress: &mut dyn FnMut(u64, u64, &str), cancel: &AtomicBool) -> Result<(), String> {
+    if let Some(library) = &paths.library {
+        let remote_files = folder.join("files");
+        copy_tree(&remote_files, library, progress, cancel)?;
+        copy_tree(library, &remote_files, progress, cancel)?;
+    }
+    Ok(())
 }
 
 fn has_open_conflict(conn: &Connection, book_id: &str) -> Result<bool, String> {
@@ -151,7 +174,7 @@ pub fn resolve(conn: &Connection, folder: &Path, base_path: &Path, conflict_id: 
 }
 
 pub fn sync_webdav(
-    conn: &Connection,
+    db: &Database,
     settings: &Settings,
     password: &str,
     cache: &Path,
@@ -169,6 +192,13 @@ pub fn sync_webdav(
             let _ = fs::remove_file(&cached_json);
         }
     }
+    let cached_progress = cache.join(crate::infrastructure::progress_sync::FILE_NAME);
+    match dav.get(crate::infrastructure::progress_sync::FILE_NAME)? {
+        Some(bytes) => write_atomic(&cached_progress, &bytes)?,
+        None => {
+            let _ = fs::remove_file(&cached_progress);
+        }
+    }
     if cached_json.exists() {
         let remote = read_remote(&cached_json)?;
         let total = remote.digital.len() as u64;
@@ -183,12 +213,10 @@ pub fn sync_webdav(
                 continue;
             }
             progress(index as u64, total, &file.file_name);
-            if let Some(bytes) = dav.get(&format!("files/{}", url_path(&relative)))? {
-                write_atomic(&target, &bytes)?;
-            }
+            dav.get_to_file(&format!("files/{}", url_path(&relative)), &target)?;
         }
     }
-    let report = sync_folder(conn, cache, base_path, paths, progress, cancel)?;
+    let report = sync_folder_db(db, cache, base_path, paths, progress, cancel)?;
     upload_snapshot(&dav, cache)?;
     upload_files(&dav, cache, progress, cancel)?;
     Ok(report)
@@ -202,7 +230,13 @@ pub fn webdav_upload_snapshot(settings: &Settings, password: &str, cache: &Path)
 
 fn upload_snapshot(dav: &WebDav, cache: &Path) -> Result<(), String> {
     let bytes = fs::read(cache.join("library.json")).map_err(|e| e.to_string())?;
-    dav.put("library.json", bytes)
+    dav.put("library.json", bytes)?;
+    let progress = cache.join(crate::infrastructure::progress_sync::FILE_NAME);
+    if progress.exists() {
+        let bytes = fs::read(&progress).map_err(|e| e.to_string())?;
+        dav.put(crate::infrastructure::progress_sync::FILE_NAME, bytes)?;
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -247,8 +281,9 @@ fn upload_files(dav: &WebDav, cache: &Path, progress: &mut dyn FnMut(u64, u64, &
             continue;
         }
         progress(index as u64, total, &key);
-        let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
-        if let Err(error) = dav.put(&format!("files/{}", url_path(relative)), bytes) {
+        // Strumieniowo z pliku: duże PDF-y nie trafiają w całości do pamięci.
+        let file = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+        if let Err(error) = dav.put(&format!("files/{}", url_path(relative)), file) {
             result = Err(error);
             break;
         }
@@ -280,6 +315,9 @@ fn percent_segment(value: &str) -> String {
     }
     out
 }
+
+/// Największy akceptowany `library.json` z serwera.
+const SNAPSHOT_LIMIT: usize = 512 * 1024 * 1024;
 
 /// Adres WebDAV musi używać https. Wyjątek: serwer w sieci lokalnej (NAS) albo na tym komputerze.
 pub fn validate_webdav_url(url: &str) -> Result<(), String> {
@@ -332,7 +370,7 @@ impl WebDav {
         format!("{}/{}", self.base.trim_end_matches('/'), path.trim_start_matches('/'))
     }
 
-    fn get(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+    fn request_get(&self, path: &str) -> Result<Option<reqwest::blocking::Response>, String> {
         let response = self
             .client
             .get(self.url(path))
@@ -345,16 +383,49 @@ impl WebDav {
         if !response.status().is_success() {
             return Err(format!("WebDAV GET {}: {}", path, response.status()));
         }
-        Ok(Some(response.bytes().map_err(|e| e.to_string())?.to_vec()))
+        Ok(Some(response))
     }
 
-    fn put(&self, path: &str, bytes: Vec<u8>) -> Result<(), String> {
+    /// Mały plik (library.json) do pamięci, z limitem rozmiaru — serwer nie może wyczerpać pamięci.
+    fn get(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.request_get(path)? {
+            None => Ok(None),
+            Some(mut response) => crate::infrastructure::files::read_limited(&mut response, SNAPSHOT_LIMIT).map(Some),
+        }
+    }
+
+    /// Plik książki strumieniowo prosto na dysk (przez plik `.part`), bez wczytywania do pamięci.
+    fn get_to_file(&self, path: &str, target: &Path) -> Result<bool, String> {
+        let Some(mut response) = self.request_get(path)? else { return Ok(false) };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        name.push(".part");
+        let tmp = target.with_file_name(name);
+        let result = (|| -> Result<(), String> {
+            let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            std::io::copy(&mut response, &mut out).map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        fs::rename(&tmp, target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        Ok(true)
+    }
+
+    fn put(&self, path: &str, body: impl Into<reqwest::blocking::Body>) -> Result<(), String> {
         self.ensure_collections(path)?;
         let response = self
             .client
             .put(self.url(path))
             .basic_auth(&self.user, Some(&self.password))
-            .body(bytes)
+            .body(body)
             .send()
             .map_err(|e| e.to_string())?;
         if !response.status().is_success() {
@@ -554,6 +625,34 @@ mod tests {
         let query = crate::domain::ListQuery { q: "autor".into(), view: String::new(), kind: String::new(), shelf_id: None, author: None, series: None, tag: None, year: None, sort: "title".into() };
         let found = rig.b.with(|conn| store::list_books(conn, &query, &rig.paths)).unwrap();
         assert_eq!(found.len(), 1, "książka z synchronizacji musi być wyszukiwalna po autorze");
+    }
+
+    #[test]
+    fn listening_progress_and_notes_travel_both_ways() {
+        let rig = Rig::new();
+        let id = rig.a.with(|conn| save_book(conn, draft("Lalka"), &rig.paths, None)).unwrap().book_id;
+        rig.set(&rig.a,
+            "INSERT INTO audiobooks (id, book_id, dir_path, files_json, total_ms, position_file, position_ms, created_at, updated_at) VALUES ('ab1', ?1, 'Audiobooki/Prus/Lalka', '[]', 1000, 0, 100, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[&id]);
+        rig.set(&rig.a,
+            "INSERT INTO ebook_annotations (id, digital_id, cfi, text, color, created_at, updated_at) VALUES ('n1', 'd1', 'epubcfi(/6/2)', 'Cytat', 'yellow', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[]);
+        rig.sync(&rig.a, "a");
+        rig.sync(&rig.b, "b");
+        let position = |db: &Database| db.with(|conn| conn.query_row("SELECT position_ms FROM audiobooks WHERE book_id=?1", [&id], |r| r.get::<_, i64>(0)).map_err(map_sql)).unwrap();
+        assert_eq!(position(&rig.b), 100, "audiobook z postępem dotarł do drugiej bazy");
+        let notes: i64 = rig.b.with(|conn| conn.query_row("SELECT COUNT(*) FROM ebook_annotations", [], |r| r.get(0)).map_err(map_sql)).unwrap();
+        assert_eq!(notes, 1);
+        // Słuchanie dalej na drugim komputerze wraca do pierwszego.
+        rig.set(&rig.b, "UPDATE audiobooks SET position_ms=900, updated_at='2026-02-01T00:00:00Z' WHERE book_id=?1", &[&id]);
+        rig.sync(&rig.b, "b");
+        rig.sync(&rig.a, "a");
+        assert_eq!(position(&rig.a), 900);
+        // Starszy stan nie cofa nowszego.
+        rig.set(&rig.b, "UPDATE audiobooks SET position_ms=5, updated_at='2025-01-01T00:00:00Z' WHERE book_id=?1", &[&id]);
+        rig.sync(&rig.b, "b");
+        rig.sync(&rig.a, "a");
+        assert_eq!(position(&rig.a), 900);
     }
 
     #[test]

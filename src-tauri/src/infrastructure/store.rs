@@ -680,50 +680,98 @@ pub fn list_files(conn: &Connection, paths: &StorePaths) -> Result<Vec<FileRow>,
     Ok(files)
 }
 
+/// Wersja dla kodu, który już trzyma połączenie (testy). W programie: `register_digital_db`.
+#[cfg(test)]
 pub fn register_digital(
     conn: &Connection,
     book_id: &str,
     source: &Path,
     paths: &StorePaths,
 ) -> Result<String, String> {
-    let library = paths.library.as_ref().ok_or_else(|| "Najpierw wybierz katalog biblioteki w ustawieniach.".to_string())?;
     let hash = crate::infrastructure::files::hash_file(source)?;
-    if let Some(title) = find_title_by_hash(conn, &hash)? {
+    let dir = digital_target_dir(conn, book_id, &hash, paths)?;
+    let placed = place_digital(source, &dir, &hash)?;
+    record_digital(conn, book_id, &placed, &hash, paths)
+}
+
+/// To samo co `register_digital`, ale skrót i kopiowanie pliku idą bez blokady bazy — baza jest
+/// zajęta tylko na sprawdzenie duplikatu i zapis wpisu, więc okno działa w tym czasie normalnie.
+pub fn register_digital_db(
+    db: &crate::infrastructure::db::Database,
+    book_id: &str,
+    source: &Path,
+    paths: &StorePaths,
+) -> Result<String, String> {
+    let hash = crate::infrastructure::files::hash_file(source)?;
+    let dir = db.with(|conn| digital_target_dir(conn, book_id, &hash, paths))?;
+    let placed = place_digital(source, &dir, &hash)?;
+    db.with(|conn| record_digital(conn, book_id, &placed, &hash, paths))
+}
+
+/// Plik umieszczony w katalogu książki.
+pub struct PlacedFile {
+    target: PathBuf,
+    name: String,
+    /// Czy plik został skopiowany (wtedy przy błędzie zapisu wpisu go usuwamy).
+    copied: bool,
+}
+
+fn digital_target_dir(conn: &Connection, book_id: &str, hash: &str, paths: &StorePaths) -> Result<PathBuf, String> {
+    let library = paths.library.as_ref().ok_or_else(|| "Najpierw wybierz katalog biblioteki w ustawieniach.".to_string())?;
+    if let Some(title) = find_title_by_hash(conn, hash)? {
         return Err(format!("Ten plik jest już przy książce „{title}”."));
     }
     let book = load_book(conn, book_id)?.ok_or_else(|| "Nie ma takiej książki.".to_string())?;
     let author = book.authors.first().map(String::as_str).unwrap_or("Nieznany autor");
-    let dir = crate::infrastructure::files::book_directory(&library.join(EBOOK_DIR), author, &book.title, book_id)?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::infrastructure::files::book_directory(&library.join(EBOOK_DIR), author, &book.title, book_id)
+}
+
+fn place_digital(source: &Path, dir: &Path, hash: &str) -> Result<PlacedFile, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let file_name = source
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "plik".into());
     let safe_name = safe_file_name(&file_name);
     let target = dir.join(&safe_name);
-    if target.exists() && crate::infrastructure::files::hash_file(&target).ok().as_deref() != Some(hash.as_str()) {
+    if target.exists() && crate::infrastructure::files::hash_file(&target).ok().as_deref() != Some(hash) {
         return Err(format!("W folderze książki jest już inny plik o nazwie „{safe_name}”."));
     }
-    if source != target {
+    let copied = source != target;
+    if copied {
         crate::infrastructure::files::copy_atomic(source, &target)?;
     }
-    let relative = relative_to(library, &target)?;
+    Ok(PlacedFile { target, name: safe_name, copied })
+}
+
+fn record_digital(conn: &Connection, book_id: &str, placed: &PlacedFile, hash: &str, paths: &StorePaths) -> Result<String, String> {
+    let discard = || {
+        // Nie zostawiamy w bibliotece kopii pliku, której nie ma w bazie.
+        if placed.copied {
+            let _ = fs::remove_file(&placed.target);
+        }
+    };
+    let library = paths.library.as_ref().ok_or_else(|| "Najpierw wybierz katalog biblioteki w ustawieniach.".to_string())?;
+    // Między skrótem a zapisem ten sam plik mógł trafić do innej książki.
+    if let Some(title) = find_title_by_hash(conn, hash)? {
+        discard();
+        return Err(format!("Ten plik jest już przy książce „{title}”."));
+    }
+    let relative = relative_to(library, &placed.target)?;
     let edition = first_edition(conn, book_id)?;
-    let format = target
+    let format = placed
+        .target
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| "bin".into());
-    let size = fs::metadata(&target).map_err(|e| e.to_string())?.len() as i64;
+    let size = fs::metadata(&placed.target).map_err(|e| e.to_string())?.len() as i64;
     let id = Uuid::new_v4().to_string();
     if let Err(error) = conn.execute(
         "INSERT INTO digital_copies (id, book_edition_id, file_path, file_name, file_size, file_hash_sha256, file_format, added_at, last_verified_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-        params![id, edition, relative, safe_name, size, hash, format, now()],
+        params![id, edition, relative, placed.name, size, hash, format, now()],
     ) {
-        // Nie zostawiamy w bibliotece kopii pliku, której nie ma w bazie.
-        if source != target {
-            let _ = fs::remove_file(&target);
-        }
+        discard();
         return Err(map_sql(error));
     }
     touch_book(conn, book_id)?;

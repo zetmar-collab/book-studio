@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, fileSrc } from "./api";
 import { useI18n } from "./i18n";
-import { errorText } from "./types";
+import { errorText, type Annotation, type AnnotationColor } from "./types";
+import { readingMinutes } from "./playback";
 
 type ReaderTheme = "light" | "sepia" | "dark";
 type Flow = "paginated" | "scrolled";
@@ -27,15 +28,29 @@ type FoliateView = HTMLElement & {
   isFixedLayout: boolean;
   book: { toc?: TocItem[]; getCover?: () => Promise<Blob | null> };
   renderer: HTMLElement & { setStyles?: (css: string) => void; next: () => Promise<void> };
+  addAnnotation: (annotation: { value: string; color?: string }) => Promise<unknown>;
+  deleteAnnotation: (annotation: { value: string }) => Promise<unknown>;
+  getCFI: (index: number, range: Range) => string;
 };
 
+type HighlightDraw = (rects: unknown, options?: { color?: string }) => SVGElement;
+
 let foliateLoaded: Promise<unknown> | null = null;
+let overlayerLoaded: Promise<{ Overlayer: { highlight: HighlightDraw } }> | null = null;
 function loadFoliate(): Promise<unknown> {
   // Moduły foliate-js leżą w public/foliate i ładują się jako zwykłe ES-moduły.
   const url = "/foliate/view.js";
   foliateLoaded ??= import(/* @vite-ignore */ url);
   return foliateLoaded;
 }
+function loadOverlayer() {
+  const url = "/foliate/overlayer.js";
+  overlayerLoaded ??= import(/* @vite-ignore */ url);
+  return overlayerLoaded;
+}
+
+const HIGHLIGHT: Record<AnnotationColor, string> = { yellow: "#f5d90a", green: "#4ade80", blue: "#60a5fa", pink: "#f472b6" };
+type Selection = { cfi: string; text: string };
 
 function bookCss(prefs: ReaderPrefs): string {
   const colors = COLORS[prefs.theme];
@@ -57,7 +72,7 @@ function bookCss(prefs: ReaderPrefs): string {
 type Props = { digitalId: string; bookId: string; title: string; onClose: () => void };
 
 export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const host = useRef<HTMLDivElement | null>(null);
   const view = useRef<FoliateView | null>(null);
   const [prefs, setPrefs] = useState<ReaderPrefs>(DEFAULTS);
@@ -70,15 +85,27 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
   const [fixed, setFixed] = useState(false);
   const [zoom, setZoom] = useState("fit-page");
   const position = useRef<{ cfi: string | null; fraction: number }>({ cfi: null, fraction: 0 });
+  /** Czy książka naprawdę się otworzyła i zgłosiła miejsce — bez tego nie nadpisujemy zapisanej pozycji. */
+  const moved = useRef(false);
   const started = useRef(Date.now());
+  const lastActivity = useRef(Date.now());
   const saveTimer = useRef<number | null>(null);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const [notes, setNotes] = useState<Annotation[]>([]);
+  const notesRef = useRef<Annotation[]>([]);
+  notesRef.current = notes;
+  const [showNotes, setShowNotes] = useState(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [activeNote, setActiveNote] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  function persist(final = false) {
-    const minutes = (Date.now() - started.current) / 60_000;
+  function persist() {
+    if (!moved.current) return;
+    // Czas czytania liczymy tylko do ostatniej aktywności (+2 min), żeby czytnik otwarty na noc nie dopisywał godzin.
+    const minutes = readingMinutes(started.current, lastActivity.current, Date.now());
     started.current = Date.now();
-    void api.saveEbookPosition(digitalId, position.current.cfi, position.current.fraction, final || minutes > 0 ? minutes : undefined).catch(() => {});
+    void api.saveEbookPosition(digitalId, position.current.cfi, position.current.fraction, minutes > 0 ? minutes : undefined).catch(() => {});
   }
 
   useEffect(() => {
@@ -86,11 +113,18 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
     let element: FoliateView | null = null;
     (async () => {
       try {
-        const [info, saved] = await Promise.all([api.ebookFile(digitalId), api.readerSettings().catch(() => ({}))]);
+        const [info, saved, savedNotes] = await Promise.all([
+          api.ebookFile(digitalId),
+          api.readerSettings().catch(() => ({})),
+          api.annotations(digitalId).catch(() => [] as Annotation[]),
+        ]);
         const merged = { ...DEFAULTS, ...(saved as Partial<ReaderPrefs>) };
         if (!alive) return;
         setPrefs(merged);
+        setNotes(savedNotes);
+        notesRef.current = savedNotes;
         await loadFoliate();
+        const { Overlayer } = await loadOverlayer();
         const response = await fetch(fileSrc(info.path));
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const blob = await response.blob();
@@ -103,10 +137,48 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
         element.addEventListener("relocate", (event) => {
           const detail = (event as CustomEvent).detail as { fraction?: number; cfi?: string; tocItem?: { label?: string } };
           position.current = { cfi: detail.cfi ?? position.current.cfi, fraction: detail.fraction ?? position.current.fraction };
+          moved.current = true;
+          lastActivity.current = Date.now();
           setFraction(detail.fraction ?? 0);
           setChapter(detail.tocItem?.label ?? "");
           if (saveTimer.current) window.clearTimeout(saveTimer.current);
           saveTimer.current = window.setTimeout(() => persist(), 2000);
+        });
+        // Zaznaczenie tekstu w rozdziale: pasek z „Zakreśl”, „Notatka”, „Słownik”, „Tłumacz”.
+        element.addEventListener("load", (event) => {
+          const { doc, index } = (event as CustomEvent).detail as { doc: Document; index: number };
+          doc.addEventListener("pointerup", () => {
+            window.setTimeout(() => {
+              const picked = doc.getSelection();
+              if (!picked || picked.isCollapsed || picked.rangeCount === 0) return;
+              const text = picked.toString().trim();
+              if (!text) return;
+              try {
+                setSelection({ cfi: element!.getCFI(index, picked.getRangeAt(0)), text: text.slice(0, 5000) });
+              } catch {
+                // zaznaczenie poza treścią książki
+              }
+            }, 0);
+          });
+          doc.addEventListener("keydown", () => {
+            lastActivity.current = Date.now();
+          });
+        });
+        // Zakreślenia rysuje foliate na warstwie każdego rozdziału po jego wczytaniu.
+        element.addEventListener("create-overlay", () => {
+          for (const note of notesRef.current) void element!.addAnnotation({ value: note.cfi, color: note.color }).catch(() => {});
+        });
+        element.addEventListener("draw-annotation", (event) => {
+          const { draw, annotation } = (event as CustomEvent).detail as { draw: (fn: HighlightDraw, options: { color: string }) => void; annotation: { color?: AnnotationColor } };
+          draw(Overlayer.highlight, { color: HIGHLIGHT[annotation.color ?? "yellow"] ?? HIGHLIGHT.yellow });
+        });
+        element.addEventListener("show-annotation", (event) => {
+          const { value } = (event as CustomEvent).detail as { value: string };
+          const found = notesRef.current.find((note) => note.cfi === value);
+          if (found) {
+            setActiveNote(found.id);
+            setShowNotes(true);
+          }
         });
         await element.open(new File([blob], info.name));
         const isFixed = Boolean(element.isFixedLayout);
@@ -146,7 +218,7 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
           .then(async (cover) => {
             if (!cover) return;
             const bytes = new Uint8Array(await cover.arrayBuffer());
-            if (bytes.length < 6_000_000) await api.ebookCover(bookId, Array.from(bytes));
+            if (bytes.length < 6_000_000) await api.ebookCover(bookId, bytes);
           })
           .catch(() => {});
       } catch (cause) {
@@ -159,7 +231,7 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
     return () => {
       alive = false;
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
-      persist(true);
+      persist();
       try {
         element?.close();
       } catch {
@@ -183,6 +255,56 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
     if (fixed) view.current?.renderer.setAttribute("zoom", zoom);
   }, [zoom, fixed]);
 
+  async function highlight(color: AnnotationColor, withNote: boolean) {
+    if (!selection) return;
+    try {
+      const saved = await api.saveAnnotation({ digitalId, cfi: selection.cfi, text: selection.text, color });
+      setNotes((current) => [...current, saved]);
+      await view.current?.addAnnotation({ value: saved.cfi, color: saved.color });
+      setSelection(null);
+      if (withNote) {
+        setActiveNote(saved.id);
+        setShowNotes(true);
+      }
+    } catch (cause) {
+      setNotice(errorText(cause));
+    }
+  }
+
+  async function changeNote(note: Annotation, patch: { note?: string | null; color?: AnnotationColor }) {
+    try {
+      const saved = await api.saveAnnotation({ id: note.id, digitalId, cfi: note.cfi, note: patch.note ?? note.note, color: patch.color ?? note.color });
+      setNotes((current) => current.map((item) => (item.id === saved.id ? saved : item)));
+      if (patch.color) await view.current?.addAnnotation({ value: saved.cfi, color: saved.color });
+    } catch (cause) {
+      setNotice(errorText(cause));
+    }
+  }
+
+  async function removeNote(note: Annotation) {
+    try {
+      await api.deleteAnnotation(note.id);
+      setNotes((current) => current.filter((item) => item.id !== note.id));
+      await view.current?.deleteAnnotation({ value: note.cfi });
+    } catch (cause) {
+      setNotice(errorText(cause));
+    }
+  }
+
+  async function exportNotes() {
+    try {
+      const path = await api.exportAnnotations(digitalId);
+      if (path) setNotice(`${t("readerExported")}: ${path}`);
+    } catch (cause) {
+      setNotice(errorText(cause));
+    }
+  }
+
+  function lookup(mode: "dictionary" | "translate") {
+    if (!selection) return;
+    void api.lookupWord(selection.text, mode, locale).catch((cause) => setNotice(errorText(cause)));
+  }
+
   function update(patch: Partial<ReaderPrefs>) {
     const next = { ...prefsRef.current, ...patch };
     setPrefs(next);
@@ -191,6 +313,10 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
+      lastActivity.current = Date.now();
+      // W polu notatki spacja i strzałki piszą tekst, a nie przewracają stron.
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.tagName === "SELECT" || target.isContentEditable)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
@@ -214,6 +340,7 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
       <div className={bar}>
         <button type="button" className={btn} onClick={onClose}>← {t("readerBack")}</button>
         <button type="button" className={btn} onClick={() => setShowToc(!showToc)} aria-expanded={showToc} disabled={toc.length === 0}>☰ {t("readerToc")}</button>
+        <button type="button" className={btn} onClick={() => setShowNotes(!showNotes)} aria-expanded={showNotes}>✎ {t("readerNotes")}{notes.length ? ` (${notes.length})` : ""}</button>
         <p className="min-w-0 flex-1 truncate text-center font-display text-lg">{title}{chapter ? <span className="text-sm text-sheet/70"> · {chapter}</span> : null}</p>
         {fixed ? (
           <select value={zoom} onChange={(event) => setZoom(event.target.value)} className="bg-transparent text-sheet">
@@ -253,6 +380,59 @@ export function EbookReader({ digitalId, bookId, title, onClose }: Props) {
         <button type="button" className="w-10 shrink-0 text-2xl opacity-40 hover:opacity-90" style={{ color: colors.fg }} onClick={() => void view.current?.prev()} aria-label={t("readerPrev")}>‹</button>
         <div ref={host} className={`min-w-0 flex-1 ${prefs.theme === "dark" && fixed ? "[&_foliate-view]:invert [&_foliate-view]:hue-rotate-180" : ""}`} />
         <button type="button" className="w-10 shrink-0 text-2xl opacity-40 hover:opacity-90" style={{ color: colors.fg }} onClick={() => void view.current?.next()} aria-label={t("readerNext")}>›</button>
+        {showNotes ? (
+          <aside className="flex w-80 shrink-0 flex-col overflow-auto border-l border-rule bg-sheet p-3 text-ink dark:border-night-rule dark:bg-night-sheet dark:text-night-ink" aria-label={t("readerNotes")}>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-xl">{t("readerNotes")}</h2>
+              <button type="button" className="text-sm underline disabled:opacity-50" disabled={notes.length === 0} onClick={() => void exportNotes()}>{t("readerExportNotes")}</button>
+            </div>
+            {notes.length === 0 ? <p className="mt-3 text-sm text-muted">{t("readerNoNotes")}</p> : null}
+            <ul className="mt-3 space-y-4">
+              {notes.map((note) => (
+                <li key={note.id} className={`border-l-4 pl-2 ${activeNote === note.id ? "bg-paper dark:bg-night" : ""}`} style={{ borderColor: HIGHLIGHT[note.color] }}>
+                  <button type="button" className="block w-full text-left text-sm italic" onClick={() => { setActiveNote(note.id); void view.current?.goTo(note.cfi); }}>
+                    „{note.text.length > 240 ? `${note.text.slice(0, 240)}…` : note.text}”
+                  </button>
+                  <textarea
+                    key={`${note.id}-${note.updatedAt}`}
+                    defaultValue={note.note ?? ""}
+                    placeholder={t("readerNotePlaceholder")}
+                    autoFocus={activeNote === note.id && !note.note}
+                    onBlur={(event) => {
+                      const value = event.target.value.trim();
+                      if (value !== (note.note ?? "")) void changeNote(note, { note: value || null });
+                    }}
+                    className="mt-1 w-full border border-rule bg-transparent p-1 text-sm dark:border-night-rule"
+                    rows={2}
+                  />
+                  <div className="mt-1 flex items-center gap-1" role="group" aria-label={t("readerColor")}>
+                    {(Object.keys(HIGHLIGHT) as AnnotationColor[]).map((color) => (
+                      <button key={color} type="button" className={`h-4 w-4 rounded-full ${note.color === color ? "ring-2 ring-stamp" : ""}`} style={{ background: HIGHLIGHT[color] }} onClick={() => void changeNote(note, { color })} aria-label={`${t("readerColor")}: ${color}`} />
+                    ))}
+                    <button type="button" className="ml-auto text-xs text-stamp" onClick={() => void removeNote(note)}>{t("readerDeleteNote")}</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </aside>
+        ) : null}
+        {selection ? (
+          <div className="absolute inset-x-0 top-2 z-10 mx-auto flex w-fit max-w-[90%] flex-wrap items-center gap-2 rounded-sm bg-binding px-3 py-2 text-sm text-sheet shadow-lg dark:bg-binding-deep" role="toolbar" aria-label={t("readerHighlight")}>
+            <span className="max-w-[16rem] truncate italic text-sheet/80">„{selection.text}”</span>
+            {(Object.keys(HIGHLIGHT) as AnnotationColor[]).map((color) => (
+              <button key={color} type="button" className="h-5 w-5 rounded-full border border-sheet/40" style={{ background: HIGHLIGHT[color] }} onClick={() => void highlight(color, false)} aria-label={`${t("readerHighlight")}: ${color}`} title={t("readerHighlight")} />
+            ))}
+            <button type="button" className={btn} onClick={() => void highlight("yellow", true)}>✎ {t("readerAddNote")}</button>
+            <button type="button" className={btn} onClick={() => lookup("dictionary")}>{t("readerDictionary")}</button>
+            <button type="button" className={btn} onClick={() => lookup("translate")}>{t("readerTranslate")}</button>
+            <button type="button" className={btn} onClick={() => setSelection(null)} aria-label={t("readerSelectionClose")}>✕</button>
+          </div>
+        ) : null}
+        {notice ? (
+          <p className="absolute inset-x-0 bottom-2 z-10 mx-auto w-fit max-w-[90%] bg-sheet px-3 py-2 text-sm text-ink shadow dark:bg-night-sheet dark:text-night-ink" role="status">
+            {notice} <button type="button" className="ml-2 underline" onClick={() => setNotice(null)}>✕</button>
+          </p>
+        ) : null}
         {loading ? <p className="absolute inset-0 flex items-center justify-center" style={{ color: colors.fg }}>{t("readerLoading")}</p> : null}
         {error ? <p className="absolute inset-x-0 top-10 mx-auto max-w-lg border-l-2 border-stamp bg-sheet p-4 text-stamp" role="alert">{error}</p> : null}
       </div>

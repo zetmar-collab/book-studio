@@ -382,10 +382,8 @@ pub async fn send_to_reader(app: AppHandle, root: String, book_ids: Vec<String>)
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        state.db.with(|conn| {
-            reader::send_books(conn, &paths, Path::new(&root), &book_ids, &state.cancel, &mut |current, total, label| {
-                emit(app, "reader", current, total, label, current == total);
-            })
+        reader::send_books(&state.db, &paths, Path::new(&root), &book_ids, &state.cancel, &mut |current, total, label| {
+            emit(app, "reader", current, total, label, current == total);
         })
     })
     .await
@@ -396,10 +394,8 @@ pub async fn import_from_reader(app: AppHandle, root: String, relative_paths: Ve
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        let report = state.db.with(|conn| {
-            reader::import_books(conn, &paths, Path::new(&root), &relative_paths, &state.cancel, &mut |current, total, label| {
-                emit(app, "reader", current, total, label, current == total);
-            })
+        let report = reader::import_books(&state.db, &paths, Path::new(&root), &relative_paths, &state.cancel, &mut |current, total, label| {
+            emit(app, "reader", current, total, label, current == total);
         });
         log_transfer_notes(state, "import z czytnika", &report);
         report
@@ -414,10 +410,8 @@ pub async fn scan_folder(app: AppHandle, path: String) -> Res<crate::infrastruct
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        state.db.with(|conn| {
-            crate::infrastructure::folder::scan(conn, &paths, Path::new(&path), &state.cancel, &mut |current, total, label| {
-                emit(app, "folder", current, total, label, current == total);
-            })
+        crate::infrastructure::folder::scan(&state.db, &paths, Path::new(&path), &state.cancel, &mut |current, total, label| {
+            emit(app, "folder", current, total, label, current == total);
         })
     })
     .await
@@ -428,10 +422,8 @@ pub async fn import_folder(app: AppHandle, root: String, relative_paths: Vec<Str
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        let result = state.db.with(|conn| {
-            crate::infrastructure::folder::import(conn, &paths, Path::new(&root), &relative_paths, &state.cancel, &mut |current, total, label| {
-                emit(app, "folder", current, total, label, current == total);
-            })
+        let result = crate::infrastructure::folder::import(&state.db, &paths, Path::new(&root), &relative_paths, &state.cancel, &mut |current, total, label| {
+            emit(app, "folder", current, total, label, current == total);
         });
         log_transfer_notes(state, "dodawanie z folderu", &result);
         log_error(state, "dodawanie z folderu", result)
@@ -453,8 +445,9 @@ fn log_transfer_notes(state: &AppState, what: &str, report: &Res<reader::Transfe
 #[tauri::command]
 pub async fn add_file(app: AppHandle, book_id: String, source_path: String) -> Res<String> {
     run(app, move |_, state| {
+        let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        state.db.with(|conn| store::register_digital(conn, &book_id, Path::new(&source_path), &paths))
+        store::register_digital_db(&state.db, &book_id, Path::new(&source_path), &paths)
     })
     .await
 }
@@ -553,18 +546,20 @@ pub async fn backup_now(app: AppHandle, kind: String) -> Res<BackupRow> {
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let settings = state.db.with(store::get_settings)?;
-        let result = state.db.with(|conn| {
+        // Kopia bazy idzie pod blokadą (API kopii SQLite), kopia plików już bez niej — okno działa normalnie.
+        let result = (|| -> Res<BackupRow> {
             let mut progress = |current, total, label: &str| emit(app, "backup", current, total, label, false);
-            match kind.as_str() {
-                "files" => backup::backup_files(conn, &settings, &mut progress, &state.cancel),
-                "full" => {
-                    let row = backup::backup_database(conn, &settings, "database")?;
-                    backup::backup_files(conn, &settings, &mut progress, &state.cancel)?;
-                    Ok(row)
-                }
-                _ => backup::backup_database(conn, &settings, "database"),
+            let database = match kind.as_str() {
+                "files" => None,
+                _ => Some(state.db.with(|conn| backup::backup_database(conn, &settings, "database"))?),
+            };
+            if kind == "files" || kind == "full" {
+                let files = backup::backup_files(&settings, &mut progress, &state.cancel)?;
+                state.db.with(|conn| store::record_backup(conn, &files))?;
+                return Ok(database.unwrap_or(files));
             }
-        });
+            database.ok_or_else(|| "Nieznany rodzaj kopii.".to_string())
+        })();
         emit(app, "backup", 1, 1, "Gotowe", true);
         log_error(state, "kopia", result)
     })
@@ -588,10 +583,9 @@ pub async fn export_library(app: AppHandle, folder: String) -> Res<()> {
     run(app, move |app, state| {
         let _guard = JobGuard::start(state)?;
         let paths = paths(state)?;
-        let result = state.db.with(|conn| {
-            let mut progress = |current, total, label: &str| emit(app, "export", current, total, label, false);
-            write_export(conn, Path::new(&folder), paths.library.as_deref(), &mut progress, &state.cancel)
-        });
+        let snap = state.db.with(store::snapshot)?;
+        let mut progress = |current, total, label: &str| emit(app, "export", current, total, label, false);
+        let result = write_export(&snap, Path::new(&folder), paths.library.as_deref(), &mut progress, &state.cancel);
         emit(app, "export", 1, 1, "Gotowe", true);
         log_error(state, "eksport", result)
     })
@@ -626,11 +620,11 @@ pub async fn sync_now(app: AppHandle) -> Res<SyncReport> {
         let report = if settings.sync_provider == "webdav" {
             let password = secrets::get_secret("webdav-password")?.unwrap_or_default();
             let cache = state.data_dir.join("webdav-cache");
-            state.db.with(|conn| sync::sync_webdav(conn, &settings, &password, &cache, &paths, &base, &mut progress, &state.cancel))
+            sync::sync_webdav(&state.db, &settings, &password, &cache, &paths, &base, &mut progress, &state.cancel)
         } else {
             match settings.sync_dir.clone().filter(|dir| !dir.trim().is_empty()) {
                 None => Err("Wybierz folder synchronizacji.".to_string()),
-                Some(folder) => state.db.with(|conn| sync::sync_folder(conn, Path::new(&folder), &base, &paths, &mut progress, &state.cancel)),
+                Some(folder) => sync::sync_folder_db(&state.db, Path::new(&folder), &base, &paths, &mut progress, &state.cancel),
             }
         };
         emit(app, "sync", 1, 1, "Gotowe", true);
@@ -779,7 +773,7 @@ pub async fn commit_import(app: AppHandle, rows: Vec<importer::ImportRow>) -> Re
                 break;
             }
             emit(app, "import", (index * 25) as u64, total, chunk.first().map(|r| r.title.as_str()).unwrap_or(""), false);
-            let part = state.db.with(|conn| importer::commit(conn, &paths, chunk))?;
+            let part = importer::commit(&state.db, &paths, chunk)?;
             summary.added += part.added;
             summary.skipped += part.skipped;
             summary.files += part.files;

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{validate_isbn, BookDraft, ProgressDraft};
+use crate::infrastructure::db::Database;
 use crate::infrastructure::db::map_sql;
 use crate::infrastructure::store::{self, StorePaths};
 
@@ -106,15 +107,17 @@ pub(crate) fn draft_from_row(row: &ImportRow, source: &str) -> BookDraft {
     }
 }
 
-pub fn commit(conn: &Connection, paths: &StorePaths, rows: &[ImportRow]) -> Result<ImportSummary, String> {
+/// Zapisuje wiersze importu. Baza jest blokowana na czas jednego wiersza, a pliki kopiowane bez blokady.
+pub fn commit(db: &Database, paths: &StorePaths, rows: &[ImportRow]) -> Result<ImportSummary, String> {
     let mut summary = ImportSummary::default();
-    let to_read_shelf: Option<String> = conn
-        .query_row("SELECT id FROM shelves WHERE name='Do przeczytania' AND is_smart_shelf=0 AND deleted_at IS NULL LIMIT 1", [], |row| row.get(0))
-        .optional()
-        .map_err(map_sql)?;
+    let to_read_shelf: Option<String> = db.with(|conn| {
+        conn.query_row("SELECT id FROM shelves WHERE name='Do przeczytania' AND is_smart_shelf=0 AND deleted_at IS NULL LIMIT 1", [], |row| row.get(0))
+            .optional()
+            .map_err(map_sql)
+    })?;
     for row in rows {
         let draft = draft_from_row(row, "import");
-        let saved = match store::save_book(conn, draft, paths, None) {
+        let saved = match db.with(|conn| store::save_book(conn, draft, paths, None)) {
             Ok(saved) => saved,
             Err(error) => {
                 summary.errors.push(format!("{}: {error}", row.title));
@@ -140,18 +143,18 @@ pub fn commit(conn: &Connection, paths: &StorePaths, rows: &[ImportRow]) -> Resu
                 review: None,
                 notes: None,
             };
-            if let Err(error) = store::save_progress(conn, progress) {
+            if let Err(error) = db.with(|conn| store::save_progress(conn, progress)) {
                 summary.errors.push(format!("{}: {error}", row.title));
             }
         }
         if row.to_read {
             if let Some(shelf) = &to_read_shelf {
-                let _ = store::add_to_shelf(conn, shelf, &saved.book_id);
+                let _ = db.with(|conn| store::add_to_shelf(conn, shelf, &saved.book_id));
             }
         }
         if paths.library.is_some() {
             for file in &row.files {
-                match store::register_digital(conn, &saved.book_id, Path::new(file), paths) {
+                match store::register_digital_db(db, &saved.book_id, Path::new(file), paths) {
                     Ok(_) => summary.files += 1,
                     Err(error) => summary.errors.push(format!("{}: {error}", row.title)),
                 }
@@ -160,7 +163,7 @@ pub fn commit(conn: &Connection, paths: &StorePaths, rows: &[ImportRow]) -> Resu
         if let Some(cover) = &row.cover_file {
             if let Ok(bytes) = fs::read(cover) {
                 if bytes.len() <= 8_000_000 && crate::infrastructure::metadata::image_type(&bytes).is_some() {
-                    let _ = store::attach_cover(conn, paths, &saved.book_id, &bytes);
+                    let _ = db.with(|conn| store::attach_cover(conn, paths, &saved.book_id, &bytes));
                 }
             }
         }
@@ -562,9 +565,9 @@ mod tests {
             ImportRow { title: "Lalka".into(), authors: vec!["Prus".into()], rating: Some(4), finished_at: Some("2025-01-02".into()), ..Default::default() },
             ImportRow { title: "Solaris".into(), authors: vec!["Lem".into()], to_read: true, ..Default::default() },
         ];
-        let first = db.with(|c| commit(c, &paths, &rows)).unwrap();
+        let first = commit(&db, &paths, &rows).unwrap();
         assert_eq!(first.added, 2);
-        let second = db.with(|c| commit(c, &paths, &rows)).unwrap();
+        let second = commit(&db, &paths, &rows).unwrap();
         assert_eq!(second.skipped, 2);
         let previewed = db.with(|c| {
             let mut copy = rows[0].clone();

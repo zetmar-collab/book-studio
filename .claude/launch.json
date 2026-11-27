@@ -4,7 +4,19 @@
     {
       "name": "book-studio-tauri",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "tauri", "dev"],
+      "runtimeArgs": [
+        "run",
+        "tauri",
+        "dev"
+      ],
+      "port": 1420
+    },
+    {
+      "name": "book-studio-demo",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "vite"
+      ],
       "port": 1420
     }
   ]
