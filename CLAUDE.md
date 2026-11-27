@@ -22,7 +22,9 @@ npm run installer        # release exe + instalator Inno Setup (installer\output
 - Nowa kolumna/tabela = nowa migracja `src-tauri/migrations/00N_*.sql` + `LATEST_SCHEMA` w `db.rs`.
 - Każdy napis UI przez `t()`; nowe klucze w `src/i18n-studio.ts` (PL i EN — `enStudio: typeof plStudio` pilnuje kompletu).
 - `public/foliate` to kopia foliate-js — nie przepisywać, aktualizować całym katalogiem.
-- CSP w `tauri.conf.json` musi pozwalać na `asset:`/`http://asset.localhost` (audio, e-booki) i `blob:` (foliate).
+- CSP w `tauri.conf.json` musi pozwalać na `asset:`/`http://asset.localhost` (audio, e-booki) i `blob:` w `frame-src`/`img-src` (foliate).
+  **Nigdy `blob:` ani `'unsafe-inline'` w `script-src`**: foliate renderuje książkę w iframe `allow-same-origin allow-scripts`
+  i zamienia skrypty z EPUB na adresy `blob:` — gdyby mogły się wykonać, miałyby dostęp do `__TAURI_INTERNALS__` (komendy programu).
 
 ## Architektura (dodatki Book Studio)
 
