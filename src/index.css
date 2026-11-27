@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-display: "Newsreader", "Palatino Linotype", Palatino, Georgia, serif;
+  --font-sans: "Sora", "Segoe UI", sans-serif;
+  --color-ink: #17211c;
+  --color-paper: #e4ece7;
+  --color-sheet: #f5f8f6;
+  --color-binding: #1b3f32;
+  --color-binding-deep: #132c23;
+  --color-stamp: #8d2e2b;
+  --color-rule: #c5d2ca;
+  --color-moss: #3e6b54;
+  --color-muted: #5c6d64;
+  --color-night: #101714;
+  --color-night-sheet: #1a2620;
+  --color-night-ink: #e7eee9;
+  --color-night-muted: #a8b8af;
+  --color-night-rule: #2c3d34;
+}
+
+/* Palety motywów. Domyślna („light”) jest w @theme powyżej. */
+html[data-palette="sepia"] {
+  --color-ink: #2f2418;
+  --color-paper: #efe4cf;
+  --color-sheet: #f8f0df;
+  --color-binding: #5a3e22;
+  --color-binding-deep: #43301b;
+  --color-stamp: #9a3b1e;
+  --color-rule: #d8c6a4;
+  --color-moss: #5f6b2c;
+  --color-muted: #6e5c44;
+}
+
+html[data-palette="ocean"] {
+  --color-ink: #13212e;
+  --color-paper: #e3ecf3;
+  --color-sheet: #f4f8fb;
+  --color-binding: #1d3f5e;
+  --color-binding-deep: #142d44;
+  --color-stamp: #b0413e;
+  --color-rule: #c3d3e0;
+  --color-moss: #2f6e73;
+  --color-muted: #586b7b;
+}
+
+html[data-palette="dark"] {
+  --color-binding: #1b3f32;
+  --color-binding-deep: #0c1d17;
+  --color-stamp: #c2514d;
+}
+
+html[data-palette="graphite"] {
+  --color-binding: #2b2f3a;
+  --color-binding-deep: #1b1e26;
+  --color-stamp: #d4874a;
+  --color-moss: #7fae8c;
+  --color-night: #15171c;
+  --color-night-sheet: #1f2229;
+  --color-night-ink: #e6e8ee;
+  --color-night-muted: #a3a8b5;
+  --color-night-rule: #333845;
+}
+
+html[data-theme="dark"] .text-muted {
+  color: var(--color-night-muted);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+html[data-theme="dark"] body {
+  background: var(--color-night);
+  color: var(--color-night-ink);
+}
+
+button,
+input {
+  font: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-stamp);
+  outline-offset: 3px;
+}
+
+.range-accent {
+  accent-color: var(--color-stamp);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
