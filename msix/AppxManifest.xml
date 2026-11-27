@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <!-- Tożsamość z Partner Center (Store ID 9N1Q5G5BDB4W) — nie zmieniać.
+       Wersję ustawia build_msix.ps1 na podstawie src-tauri/tauri.conf.json. -->
+  <Identity
+    Name="MarekZettel-zetmar.BookStudio"
+    Publisher="CN=15A53D32-C868-48EE-B700-5DBB5449CA1B"
+    Version="1.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <!-- MUSI być dokładnie nazwą zarezerwowaną w Partner Center. -->
+    <DisplayName>Book Studio</DisplayName>
+    <PublisherDisplayName>Marek Zettel - zetmar</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0"
+                        MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="pl-PL" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="BookStudio"
+                 Executable="book-studio.exe"
+                 EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Book Studio"
+        Description="Biblioteka książek papierowych, e-booków i audiobooków z czytnikiem i odtwarzaczem. / Library of paper books, e-books and audiobooks with a reader and player."
+        BackgroundColor="#1B3F32"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile
+          Wide310x150Logo="Assets\Wide310x150Logo.png"
+          Square310x310Logo="Assets\Square310x310Logo.png"
+          Square71x71Logo="Assets\Square71x71Logo.png"
+          ShortName="Book Studio" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#1B3F32" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- aplikacja desktopowa (pełne zaufanie) + sieć na metadane i okładki -->
+    <rescap:Capability Name="runFullTrust" />
+    <Capability Name="internetClient" />
+  </Capabilities>
+</Package>

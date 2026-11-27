@@ -9,7 +9,19 @@ Wyprowadzone z `../Bibloteka` (Library Studio); czytnik z `../Czytnik` (foliate-
 npm run tauri dev        # okno deweloperskie
 npm run check            # tsc + vitest + cargo test — uruchamiać po każdej zmianie
 npm run installer        # release exe + instalator Inno Setup (installer\output)
+npm run msix             # pakiet MSIX do Microsoft Store (msix_out\BookStudio-<wersja>.msix, niepodpisany)
 ```
+
+## Microsoft Store
+
+- Tożsamość (nie zmieniać): `Name=MarekZettel-zetmar.BookStudio`, `Publisher=CN=15A53D32-C868-48EE-B700-5DBB5449CA1B`,
+  `PublisherDisplayName=Marek Zettel - zetmar`, Store ID `9N1Q5G5BDB4W`, PFN `MarekZettel-zetmar.BookStudio_411qrz2m02jw4`.
+- `Package/Properties/DisplayName` musi być nazwą zarezerwowaną w Partner Center („Book Studio”).
+- Wersja tylko w `src-tauri/tauri.conf.json` (i `package.json`, `Cargo.toml`, `installer/bookstudio.iss`); `build_msix.ps1` wpisuje ją do manifestu.
+- Do Store wysyłamy pakiet **niepodpisany**. Test lokalny: podpisać kopię certyfikatem testowym z `Cert:\CurrentUser\My`
+  (ten sam Subject, wspólny z Audiobook Player) i `Add-AppxPackage`.
+- MSIX nie wirtualizuje istniejącego `%APPDATA%\pl.zetmar.bookstudio` — wersja ze Store i z instalatora dzielą bazę i blokadę jednej instancji.
+- Skrypty `.ps1` zapisywać jako UTF-8 **z BOM** (Windows PowerShell 5 inaczej psuje polskie znaki).
 
 ## Krytyczne — nie łamać
 

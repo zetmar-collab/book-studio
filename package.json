@@ -11,7 +11,8 @@
     "tauri": "tauri",
     "installer": "powershell -ExecutionPolicy Bypass -File installer/build.ps1",
     "test": "vitest run",
-    "check": "tsc --noEmit && vitest run && cargo test --manifest-path src-tauri/Cargo.toml"
+    "check": "tsc --noEmit && vitest run && cargo test --manifest-path src-tauri/Cargo.toml",
+    "msix": "powershell -ExecutionPolicy Bypass -File msix/build_msix.ps1"
   },
   "dependencies": {
     "@fontsource/newsreader": "^5.2.8",

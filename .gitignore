@@ -7,3 +7,4 @@ src-tauri/target/
 .env
 .env.*
 .kopia-przed-audytem-2026-11-25/
+msix_out/
