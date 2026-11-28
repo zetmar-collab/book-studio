@@ -73,3 +73,47 @@ Plus reading and listening statistics, 6 themes, a Polish and English interface,
 - 6 themes, Polish and English
 
 **Keywords**: library, ebook, audiobook, reader, book catalog, epub
+
+## Co nowego — 1.0.3 (zgłoszenie 2, 28.11.2026)
+
+### pl-PL
+
+Wersja 1.0.3
+
+Nowe:
+• Panel „Kontynuuj” — powrót do ostatnio czytanej lub słuchanej książki jednym kliknięciem.
+• Zakreślenia i notatki w czytniku e-booków, zapis notatek do Markdown, słownik i tłumacz dla zaznaczonego tekstu.
+• Rozdziały wewnątrz plików M4B/M4A w odtwarzaczu audiobooków.
+• Synchronizacja postępu słuchania, miejsca w e-bookach i notatek między komputerami.
+• Propozycja kolejnego tomu serii, seria dni i dzienny cel w statystykach.
+• Znacznik „Brak pliku” przy książkach z odłączonego dysku.
+
+Poprawki:
+• Czytnik i odtwarzacz nie gubią zapisanego miejsca.
+• Kopie zapasowe, archiwum i synchronizacja nie blokują okna programu.
+• Bezpieczniejsze przywracanie archiwum i sprawdzanie sumy kontrolnej kopii bazy.
+• Pierwsza automatyczna kopia zapasowa krótko po uruchomieniu.
+• Komunikaty błędów przetłumaczone na angielski.
+
+Nowe cechy produktu: „Zakreślenia i notatki w czytniku, rozdziały M4B”, „Synchronizacja postępu, panel Kontynuuj i seria dni”.
+
+### en-US
+
+Version 1.0.3
+
+New:
+• Continue panel — get back to the book you were last reading or listening to in one click.
+• Highlights and notes in the e-book reader, notes export to Markdown, dictionary and translation for selected text.
+• Chapters inside M4B/M4A files in the audiobook player.
+• Sync of listening progress, e-book reading positions and notes between computers.
+• Next book in the series suggestion, daily streak and daily goal in statistics.
+• “File missing” mark for books on a disconnected drive.
+
+Fixes:
+• The reader and the player no longer lose your saved place.
+• Backups, archives and sync no longer freeze the app window.
+• Safer archive restore and database backup checksum verification.
+• First automatic backup shortly after start.
+• Error messages translated into English.
+
+New product features: “Reader highlights and notes, M4B chapters”, “Progress sync, Continue panel and daily streak”.

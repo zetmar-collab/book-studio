@@ -23,6 +23,10 @@ npm run msix             # pakiet MSIX do Microsoft Store (msix_out\BookStudio-<
 - MSIX nie wirtualizuje istniejącego `%APPDATA%\pl.zetmar.bookstudio` — wersja ze Store i z instalatora dzielą bazę i blokadę jednej instancji.
 - Zgłoszenie 1 wysłane do certyfikacji 27.11.2026 jako wersja 1.0.2 (wcześniej 1.0.1, wycofana): cena 0 PLN, wszystkie rynki, kategoria Books + reference
   (+ Productivity), polityka prywatności `PRIVACY.md`, opisy pl-PL i en-US (`msix/store_listing.md`), notatka dla testerów.
+  Przeszło — aplikacja jest w Store.
+- Zgłoszenie 2 (aktualizacja 1.0.3) wysłane do certyfikacji 28.11.2026: „Co nowego” pl-PL i en-US, dwie nowe cechy produktu,
+  publikacja od razu po certyfikacji. Notatka dla testerów jest teraz na poziomie produktu: „Additional Testing Information”
+  (`/dashboard/products/9N1Q5G5BDB4W/suppinfo/additionaltestinginfo`), a nie w opcjach zgłoszenia.
 - Partner Center odrzuca pakiet o tej samej pełnej nazwie (wersji), nawet po usunięciu starego — każde ponowne wgranie = wyższa wersja.
 - Zrzuty do sklepu (`msix/store_screenshots`, 1920×1080, przykładowe dane): `npx vite` + Edge headless na
   `http://localhost:1420/?demo&lang=pl&theme=light&kind=audio&player=lalka` (tryb demo w `src/demo.ts`, tylko w dev).
